@@ -3,6 +3,7 @@ vim.opt.rtp:prepend(vim.fn.getcwd())
 local petal = require("petal")
 local t = petal._t
 
+
 local fails, n = 0, 0
 local function test(name, fn)
   n = n + 1
@@ -112,6 +113,12 @@ test("parse_conflicts", function()
   })
   h = assert(io.open(dir .. "/plain-crlf.txt", "wb")); h:write("a\r\nb\r\n"); h:close()
   eq(t.parse_conflicts(dir .. "/plain-crlf.txt"), {})
+  h = assert(io.open(dir .. "/conf-midline.txt", "wb"))
+  h:write("one\ntwo x <<<<<<< not a marker\nthree\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> other\n")
+  h:close()
+  eq(t.parse_conflicts(dir .. "/conf-midline.txt"), {
+    { line = 4, ours = { "ours" }, base = {}, theirs = { "theirs" } },
+  })
 end)
 
 test("parse_files", function()
@@ -403,6 +410,40 @@ test("paint: incremental repaints end with the same lines and highlights as a fr
   vim.api.nvim_buf_delete(buf, { force = true })
 end)
 
+test("paint: large buffers switch to the decoration provider and back", function()
+  local buf = vim.api.nvim_create_buf(false, true)
+  local function frame(n, extra)
+    local L, H = {}, {}
+    for i = 1, n do
+      L[i] = "+line " .. i .. (extra or "")
+      H[i] = { i - 1, 0, #L[i], "GitDiffAdd" }
+    end
+    return L, H
+  end
+  local L, H = frame(1200)
+  t.paint(buf, L, H)
+  eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), L)
+  eq(t.DECOR[buf], H, "large paint did not use the decoration provider")
+  eq(#vim.api.nvim_buf_get_extmarks(buf, t.ns, 0, -1, {}), 0, "large paint wrote permanent extmarks")
+  local L2 = vim.list_slice(L, 1, #L)
+  L2[600] = "-changed"
+  H[600] = { 599, 0, #L2[600], "GitDiffDelete" }
+  t.paint(buf, L2, H)
+  eq(vim.api.nvim_buf_get_lines(buf, 599, 600, false)[1], "-changed")
+  eq(t.DECOR[buf], H, "large repaint lost its decoration state")
+  local SL, SH = frame(3)
+  t.paint(buf, SL, SH)
+  eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), SL)
+  eq(t.DECOR[buf], nil, "small paint kept decoration state")
+  local marks = vim.api.nvim_buf_get_extmarks(buf, t.ns, 0, -1, { details = true })
+  eq(#marks, 3, "small paint did not restore real extmarks")
+  eq(marks[1][4].hl_group, "GitDiffAdd")
+  t.paint(buf, L, H)
+  eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), L)
+  eq(t.DECOR[buf], H, "switching large again did not restore decoration state")
+  vim.api.nvim_buf_delete(buf, { force = true })
+end)
+
 test("git_batch: one process, same results as one spawn per command", function()
   local gdir = vim.fn.tempname()
   vim.fn.mkdir(gdir, "p")
@@ -656,6 +697,169 @@ test("refresh: an unchanged diff keeps its object and rows; a file that left its
   eq(t.S.open["untracked:a.txt"], nil, "a.txt left Untracked but is still expanded there")
   vim.cmd.cd(cwd)
   vim.fn.delete(rdir, "rf")
+end)
+
+test("refresh: ref and remote caches skip git log/remote while unchanged", function()
+  local rdir, g = repo()
+  vim.fn.writefile({ "x" }, rdir .. "/x.txt")
+  g({ "add", "." }); g({ "commit", "-qm", "base" })
+  local cwd = vim.fn.getcwd()
+  local real, calls = vim.system, {}
+  local function count(needle)
+    local n = 0
+    for _, c in ipairs(calls) do
+      local at = 1
+      while true do
+        local x = c:find(needle, at, true)
+        if not x then break end
+        n, at = n + 1, x + 1
+      end
+    end
+    return n
+  end
+  local ok, err = pcall(function()
+    vim.cmd.cd(rdir)
+    petal.open()
+    assert(vim.wait(3000, function() return t.S.data end, 10), "status never rendered")
+    settled()
+    assert(t.S.ref_cache, "ref cache was never written")
+    vim.system = function(cmd, ...)
+      calls[#calls + 1] = table.concat(cmd, " "):gsub("'", "")
+      return real(cmd, ...)
+    end
+    petal.refresh()
+    settled()
+    eq(count("git log --graph"), 0, "unchanged refresh reran log --graph")
+    eq(count("git remote -v"), 0, "unchanged refresh reran remote -v")
+    vim.fn.writefile({ "x", "edit" }, rdir .. "/x.txt")
+    petal.refresh()
+    settled()
+    eq(count("git log --graph"), 0, "a worktree edit reran log --graph")
+    eq(count("git remote -v"), 0, "a worktree edit reran remote -v")
+    g({ "commit", "-qam", "second" })
+    calls = {}
+    petal.refresh()
+    settled()
+    assert(count("git log --graph") > 0, "a commit did not invalidate the ref cache")
+    calls = {}
+    petal.refresh()
+    settled()
+    eq(count("git log --graph"), 0, "post-commit refresh did not reuse the ref cache")
+    g({ "remote", "add", "origin", "git@example.com:o/r.git" })
+    calls = {}
+    petal.refresh()
+    settled()
+    assert(count("git remote -v") > 0, "a remote change did not invalidate the remote cache")
+  end)
+  vim.system = real
+  vim.cmd.cd(cwd)
+  vim.fn.delete(rdir, "rf")
+  assert(ok, err)
+end)
+
+test("fold: za and zM->zR reuse cached diffs until a file changes", function()
+  local rdir, g = repo()
+  vim.fn.writefile({ "one", "two" }, rdir .. "/x.txt")
+  g({ "add", "." }); g({ "commit", "-qm", "base" })
+  vim.fn.writefile({ "one", "two", "three" }, rdir .. "/x.txt")
+  local cwd = vim.fn.getcwd()
+  local real, calls = vim.system, {}
+  local function diffs()
+    local n = 0
+    for _, c in ipairs(calls) do
+      if c:find("git diff", 1, true) or c:find("core.quotePath=false diff", 1, true) then n = n + 1 end
+    end
+    return n
+  end
+  local ok, err = pcall(function()
+    vim.cmd.cd(rdir)
+    petal.open()
+    assert(vim.wait(3000, function() return t.S.data and #t.S.data.st.unstaged == 1 end, 10), "status never rendered")
+    settled()
+    vim.system = function(cmd, ...)
+      calls[#calls + 1] = table.concat(cmd, " "):gsub("'", "")
+      return real(cmd, ...)
+    end
+    vim.fn.search("x.txt")
+    vim.api.nvim_feedkeys("za", "x", false)
+    assert(vim.wait(3000, function() return t.S.diffs["unstaged:x.txt"] end, 10), "za never loaded the diff")
+    eq(diffs(), 1, "first za did not spawn exactly one diff")
+    vim.api.nvim_feedkeys("za", "x", false) -- close
+    vim.api.nvim_feedkeys("za", "x", false) -- reopen from the stat cache
+    eq(diffs(), 1, "cached za respawned the diff")
+    vim.fn.maparg("zM", "n", false, true).callback()
+    vim.fn.maparg("zR", "n", false, true).callback()
+    eq(diffs(), 1, "zM -> zR respawned an unchanged diff")
+    vim.fn.writefile({ "one", "two", "three", "four" }, rdir .. "/x.txt")
+    vim.fn.maparg("zR", "n", false, true).callback()
+    assert(vim.wait(3000, function()
+      local d = t.S.diffs["unstaged:x.txt"]
+      return d and vim.tbl_contains(d.hunks[1].lines, "+four")
+    end, 10), "edited file was not diffed again")
+    eq(diffs(), 2, "edited file did not respawn exactly one diff")
+  end)
+  vim.system = real
+  vim.cmd.cd(cwd)
+  vim.fn.delete(rdir, "rf")
+  assert(ok, err)
+end)
+
+test("fold: packed-refs staged diff cache invalidates when the packed HEAD commit moves", function()
+  local rdir, g = repo()
+  vim.fn.writefile({ "one", "two" }, rdir .. "/x.txt")
+  g({ "add", "." }); g({ "commit", "-qm", "base" })
+  g({ "pack-refs", "--all" })
+  assert(vim.uv.fs_stat(rdir .. "/.git/refs/heads/main") == nil, "main stayed a loose ref")
+  vim.fn.writefile({ "one", "two", "three" }, rdir .. "/x.txt")
+  g({ "add", "x.txt" })
+  local cwd = vim.fn.getcwd()
+  local real, calls = vim.system, {}
+  local function diffs()
+    local n = 0
+    for _, c in ipairs(calls) do
+      if c:find("git diff", 1, true) or c:find("core.quotePath=false diff", 1, true) then n = n + 1 end
+    end
+    return n
+  end
+  local ok, err = pcall(function()
+    vim.cmd.cd(rdir)
+    petal.open()
+    assert(vim.wait(3000, function() return t.S.data and #t.S.data.st.staged == 1 end, 10), "status never rendered")
+    settled()
+    vim.system = function(cmd, ...)
+      calls[#calls + 1] = table.concat(cmd, " "):gsub("'", "")
+      return real(cmd, ...)
+    end
+    vim.fn.search("x.txt")
+    vim.api.nvim_feedkeys("za", "x", false)
+    assert(vim.wait(3000, function() return t.S.diffs["staged:x.txt"] end, 10), "za never loaded the staged diff")
+    eq(diffs(), 1, "first za did not spawn exactly one diff")
+    vim.api.nvim_feedkeys("za", "x", false)
+    vim.api.nvim_feedkeys("za", "x", false)
+    eq(diffs(), 1, "unchanged packed-HEAD staged diff was not reused")
+    -- advance refs/heads/main inside packed-refs only: the index stat is untouched, so only a
+    -- correct packed-refs HEAD oid can invalidate the staged diff stamp
+    local tree = vim.trim(g({ "rev-parse", "HEAD^{tree}" }))
+    local parent = vim.trim(g({ "rev-parse", "HEAD" }))
+    local child = vim.trim(g({ "commit-tree", tree, "-p", parent, "-m", "other" }))
+    local pf = rdir .. "/.git/packed-refs"
+    local fd = assert(io.open(pf, "rb"))
+    local packed = fd:read("*a")
+    fd:close()
+    local needle = parent .. " refs/heads/main"
+    assert(packed:find(needle, 1, true), "packed main ref missing")
+    packed = packed:gsub(vim.pesc(needle), child .. " refs/heads/main")
+    fd = assert(io.open(pf, "wb"))
+    fd:write(packed)
+    fd:close()
+    vim.api.nvim_feedkeys("za", "x", false)
+    vim.api.nvim_feedkeys("za", "x", false)
+    assert(vim.wait(3000, function() return diffs() == 2 end, 10), "moved packed HEAD did not invalidate the staged diff")
+  end)
+  vim.system = real
+  vim.cmd.cd(cwd)
+  vim.fn.delete(rdir, "rf")
+  assert(ok, err)
 end)
 
 test("refresh: a mostly-open section diffs whole (--no-renames); unmerged lines glue onto nothing", function()
