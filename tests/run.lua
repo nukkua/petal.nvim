@@ -1689,6 +1689,7 @@ test("absorb: multiple files blame in one batch and fold into their unpushed own
   a[3] = "a absorbed"; vim.fn.writefile(a, rdir .. "/a.txt")
   b[3] = "b absorbed"; vim.fn.writefile(b, rdir .. "/b.txt")
   g({ "add", "a.txt", "b.txt" })
+  local index = vim.trim(g({ "write-tree" }))
   local counts, real_system = { blame = 0 }, vim.system
   vim.system = function(cmd, ...)
     local s = table.concat(cmd, " ")
@@ -1705,12 +1706,18 @@ test("absorb: multiple files blame in one batch and fold into their unpushed own
   vim.wait(200)
   eq(#t.S.data.st.staged, 2)
   vim.fn.search("a.txt")
+  local last = t.S.history[1]
   vim.api.nvim_feedkeys("a", "x", false)
   assert(vim.wait(10000, function()
-    return g({ "--no-optional-locks", "status", "--porcelain" }) == "" and g({ "log", "-2", "--format=%s" }) == "change b\nchange a\n"
+    for _, entry in ipairs(t.S.history) do
+      if entry == last then break end
+      if entry.cmd == "git read-tree " .. index and entry.code == 0 then return true end
+    end
   end, 50), "absorb did not finish cleanly")
   vim.fn.confirm = real_confirm
   vim.system = real_system
+  eq(g({ "--no-optional-locks", "status", "--porcelain" }), "")
+  eq(g({ "log", "-2", "--format=%s" }), "change b\nchange a\n")
   eq(g({ "show", "HEAD:b.txt" }), "b1\nb2\nb absorbed\nb4\nb5\nb6\nb7\nb8\n")
   eq(g({ "show", "HEAD~1:a.txt" }), "a1\na2\na absorbed\na4\na5\na6\na7\na8\n")
   eq(counts.blame, 1, "two file blames were not in one git_batch process")

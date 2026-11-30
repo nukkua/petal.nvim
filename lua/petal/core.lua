@@ -3161,7 +3161,7 @@ local function ribbon_patch(raw, hunk)
       staged = table.concat(vim.list_extend(vim.list_extend({}, header), part), "\n") .. "\n"
     end
   end
-  scan_lines(raw, function(line)
+  for _, line in ipairs(lines(raw)) do
     local o, oc, n, count = line:match("^@@ %-(%d+),?(%d*) %+(%d+),?(%d*) @@")
     if n then
       finish()
@@ -3183,7 +3183,7 @@ local function ribbon_patch(raw, hunk)
     elseif not seen_hunk and (line:match("^diff %-%-git ") or line:match("^%-%-%- ") or line:match("^%+%+%+ ")) then
       header[#header + 1] = line
     end
-  end)
+  end
   finish()
   if #header == 3 and not vim.tbl_contains(header, "--- /dev/null") and not vim.tbl_contains(header, "+++ /dev/null") then
     return staged
