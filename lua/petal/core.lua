@@ -6,8 +6,10 @@
 
 local M = {}
 
-local ok_tn, table_new = pcall(require, "table.new")
-local new_tab = ok_tn and table_new or function() return {} end
+local new_tab = (function()
+  local ok, f = pcall(require, "table.new")
+  return ok and f or function() return {} end
+end)()
 local HOME = vim.uv.os_homedir()
 local BYTE_STR = {}
 for b = 32, 126 do BYTE_STR[b] = string.char(b) end
@@ -452,17 +454,19 @@ local function stat_eq(a, b)
   for i = 1, 7 do if a[i] ~= b[i] then return false end end
   return true
 end
+local config_stamp, ref_stamp
+do -- scoped: core.lua is near Lua's 200-locals-per-function limit
 local function fmt_stat(st)
   return st and (st.size .. ":" .. st.mtime.sec .. ":" .. st.mtime.nsec .. ":" .. st.ctime.sec .. ":" .. st.ctime.nsec .. ":" .. st.ino) or "-"
 end
 local function stat_str(p) return fmt_stat(vim.uv.fs_stat(p)) end
-local function config_stamp()
+function config_stamp()
   local xdg = vim.env.XDG_CONFIG_HOME or (HOME .. "/.config")
   return table.concat({ stat_str(S.commondir .. "/config"), S.gitdir ~= S.commondir and stat_str(S.gitdir .. "/config.worktree") or "-",
     stat_str(xdg .. "/git/config"), stat_str(HOME .. "/.gitconfig") }, "\0")
 end
 -- refs are loose files plus packed-refs; stash is left out so stash-only changes keep this cache valid
-local function ref_stamp(base, cfg_stamp)
+function ref_stamp(base, cfg_stamp)
   if S.reftable or not (S.commondir and S.gitdir) then return nil end
   local parts = { cfg_stamp or "", tostring(C.recent), base or "", stat_str(S.gitdir .. "/HEAD"), stat_str(S.commondir .. "/packed-refs") }
   local n, overflow = 0, false
@@ -491,6 +495,7 @@ local function ref_stamp(base, cfg_stamp)
   walk(S.commondir .. "/refs")
   if overflow then return nil end
   return table.concat(parts, "\0")
+end
 end
 local function head_oid_fast()
   if S.reftable or not (S.gitdir and S.commondir) then return nil end
