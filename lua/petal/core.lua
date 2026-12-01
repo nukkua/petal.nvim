@@ -412,9 +412,9 @@ local function fetch_bg(cb)
   end
   if vim.uv.now() - F.at < FETCH_TTL then return flush() end
   F.job = true
-  git({ "fetch", "--all", "--prune" }, { log = true }, function(r)
+  git({ "fetch", "--all", "--prune" }, { log = true }, function()
     F.job, F.at = false, vim.uv.now()
-    if r.code ~= 0 or (r.stderr and r.stderr ~= "") then M.refresh() end
+    M.refresh() -- also clears the header's "fetching…"
     flush()
   end)
 end
@@ -1369,7 +1369,11 @@ end
 
 local function render(focus)
   local buf, d = S.buf, S.data
-  if not (d and buf and vim.api.nvim_buf_is_valid(buf)) then return end
+  if not (buf and vim.api.nvim_buf_is_valid(buf)) then return end
+  if not d then -- first refresh still running: say so instead of a blank (or the previous repo's) buffer
+    S.rows[buf] = {}
+    return paint(buf, { "Loading…" }, { { 0, 0, #"Loading…", "Comment" } })
+  end
   local win = vim.fn.bufwinid(buf)
   local cur = win ~= -1 and vim.api.nvim_win_get_cursor(win)[1] or 1
   local want = focus or key((S.rows[buf] or {})[cur])
@@ -1400,6 +1404,7 @@ local function render(focus)
     add({ { "Conflict: ", sub }, { x.target, "GitRemote" }, { (" · %d file%s · "):format(#fs, #fs > 1 and "s" or ""), sub },
       { names, "GitChangeUnmerged" } })
   end
+  if S.fetch.job then add({ { "Fetch:    ", sub }, { "fetching…", "Comment" } }) end
   local busy, s = {}, state()
   for _, b in ipairs(BUSY) do if s[b[1]] then busy[#busy + 1] = b[2] end end
   if #busy > 0 then add({ { "State:    ", sub }, { table.concat(busy, ", ") .. " in progress", "GitChangeUnmerged" } }) end
@@ -4420,6 +4425,7 @@ function M.open()
       if w ~= width then width = w; render() end
     end })
   end
+  if not S.data then render() end
   local cur = vim.api.nvim_get_current_buf()
   if cur ~= S.buf then
     S.prev = cur
