@@ -1,21 +1,31 @@
 -- petal — magit-style git status + popups on the git CLI
--- :Petal (or require("petal").open()) opens it, ? lists every key. Every git call is async (vim.system); a refresh is one
+-- :Petal (or require("petal").open()) opens it, ? lists active keys. Repo discovery and init wait for git; a refresh is one
 -- parallel batch of short processes, toggles re-render from cache, and only changed lines are redrawn.
 -- ponytail: no worktree/submodule popups; no credential prompts (use ssh-agent or a credential
 -- helper); a ' in a repo path breaks the $EDITOR bridge
 
 local M = {}
 
+local new_tab = (function()
+  local ok, f = pcall(require, "table.new")
+  return ok and f or function() return {} end
+end)()
+local HOME = vim.uv.os_homedir()
+local BYTE_STR = {}
+for b = 32, 126 do BYTE_STR[b] = string.char(b) end
+local SPACES = setmetatable({}, { __index = function(t, n) local v = (" "):rep(n); t[n] = v; return v end })
+
 local C = {
   reviewers = {},                                      -- offered by PR create (gh); empty = never asks
-  base_branches = { "origin/develop", "origin/main" }, -- tried in order for "merged into", then origin/HEAD
+  base_branches = { "origin/develop", "origin/main" }, -- first existing ref; fallback: origin/HEAD, then origin/develop
   recent = 10,                                         -- commits in the Recent section
   height = 12,                                         -- height of the bottom pickers/popups
-  commit_suggest = nil,                                -- argv: staged diff on stdin -> commit message on stdout;
+  commit_suggest = nil,                                -- argv: diff being committed on stdin -> commit message on stdout;
                                                        -- runs when the commit buffer opens, <c-c><c-s> accepts,
                                                        -- <c-c><c-y> accepts and commits
   mappings = {},                                       -- status keys: { [key] = action name | false }, see :h petal-mappings
   watch = true,                                        -- refresh the open status when the repo changes on disk
+  diff_ribbons = true,                                 -- add a ribbon gutter to d when diff-ribbons.nvim is installed
   simple = false,                                      -- just status + core keys: no PR line, conflict radar,
                                                        -- background fetch, watcher or commit summary, see :h petal-opt-simple
 }
@@ -52,7 +62,7 @@ local PR_CACHE = vim.fn.stdpath("cache") .. "/petal_pr.json"
 -- git asks this nvim to edit COMMIT_EDITMSG / git-rebase-todo / TAG_EDITMSG over RPC and waits
 -- until M.edit drops the lock (or nvim is gone). It also passes the index git will commit
 -- (-a/--only/paths use a temporary one) and whether the parent git is amending
-local EDITOR = [[f(){ case $1 in /*) p=$1;; *) p=$PWD/$1;; esac; i=${GIT_INDEX_FILE:-}; case $i in ""|/*) ;; *) i=$PWD/$i;; esac; a=$(ps -o args= -p $PPID 2>/dev/null | grep -c -e ' --am'); touch "$p.nvlock"; "$NVIM_BIN" --server "$NVIM" --remote-expr "luaeval('require(\"petal\").edit(_A[1], _A[2], _A[3] > 0)', ['$p', '$i', $a])" >/dev/null; while [ -e "$p.nvlock" ] && [ -e "$NVIM" ]; do sleep 0.05; done; }; f]]
+local EDITOR = [[f(){ case $1 in /*) p=$1;; *) p=$PWD/$1;; esac; i=${GIT_INDEX_FILE:-}; case $i in ""|/*) ;; *) i=$PWD/$i;; esac; if [ -r "/proc/$PPID/cmdline" ]; then case "$(tr '\0' ' ' <"/proc/$PPID/cmdline")" in *' --am'*) a=1;; *) a=0;; esac; else a=$(ps -o args= -p $PPID 2>/dev/null | grep -c -e ' --am'); fi; touch "$p.nvlock"; "$NVIM_BIN" --server "$NVIM" --remote-expr "luaeval('require(\"petal\").edit(_A[1], _A[2], _A[3] > 0)', ['$p', '$i', $a])" >/dev/null; while [ -e "$p.nvlock" ] && [ -e "$NVIM" ]; do sleep 0.01; done; }; f]]
 
 -- defaults only (default = true): a colorscheme can set any of these
 local HL = {
@@ -109,23 +119,6 @@ local function lines(s)
   return t
 end
 -- lines() streamed: no intermediate table, same trimempty edges and internal blank lines
-local function scan_lines(s, fn)
-  if not s or s == "" then return end
-  local i, pending, seen = 1, 0, false
-  while i <= #s do
-    local j = s:find("\n", i, true)
-    local l = j and s:sub(i, j - 1) or s:sub(i)
-    if l == "" then
-      pending = pending + 1
-    else
-      if seen then for _ = 1, pending do fn("") end end
-      seen, pending = true, 0
-      fn(l)
-    end
-    if not j then break end
-    i = j + 1
-  end
-end
 -- every message is "subject: what happened", extra lines are detail.
 -- info goes to fidget (corner, fades out); warnings/errors stay in vim.notify so they're not missed.
 -- with the builtin vim.notify they're echoed in color (icon, subject); a notifier plugin gets plain text
@@ -257,9 +250,11 @@ local function slurp_uv(p)
   if not fd then return nil end
   local st = vim.uv.fs_fstat(fd)
   if not st or st.size == 0 then vim.uv.fs_close(fd); return st and "" or nil end
-  local out, off = {}, 0
+  local chunk = vim.uv.fs_read(fd, st.size, 0)
+  if chunk and #chunk == st.size then vim.uv.fs_close(fd); return chunk end
+  local out, off = { chunk or "" }, chunk and #chunk or 0
   while off < st.size do
-    local chunk = vim.uv.fs_read(fd, st.size - off, off)
+    chunk = vim.uv.fs_read(fd, st.size - off, off)
     if not chunk or #chunk == 0 then break end
     out[#out + 1] = chunk
     off = off + #chunk
@@ -275,6 +270,8 @@ local function slurp(p)
   return v
 end
 local function git_batch(cmds, cb)
+  if #cmds == 0 then return cb({}) end
+  if #cmds == 1 and not M._batch_sh then return git(cmds[1], nil, function(r) cb({ r }) end) end
   local function fallback()
     local res, left = {}, #cmds
     for i, args in ipairs(cmds) do
@@ -414,9 +411,9 @@ local function fetch_bg(cb)
   end
   if vim.uv.now() - F.at < FETCH_TTL then return flush() end
   F.job = true
-  git({ "fetch", "--all", "--prune" }, { log = true }, function(r)
+  git({ "fetch", "--all", "--prune" }, { log = true }, function()
     F.job, F.at = false, vim.uv.now()
-    if r.code ~= 0 or (r.stderr and r.stderr ~= "") then M.refresh() end
+    M.refresh() -- also clears the header's "fetching…"
     flush()
   end)
 end
@@ -448,34 +445,134 @@ local function base_of(c, cb)
   git({ "rev-parse", "-q", "--verify", c .. "^" }, nil, function(r) cb(r.code == 0 and c .. "^" or "--root") end)
 end
 
+local function stat_tuple(st)
+  return st and { st.size, st.mtime.sec, st.mtime.nsec, st.ctime.sec, st.ctime.nsec, st.ino, st.mode } or false
+end
+local function stat_eq(a, b)
+  if not a or not b then return a == b end
+  for i = 1, 7 do if a[i] ~= b[i] then return false end end
+  return true
+end
+local config_stamp, ref_stamp
+do -- scoped: core.lua is near Lua's 200-locals-per-function limit
+local function fmt_stat(st)
+  return st and (st.size .. ":" .. st.mtime.sec .. ":" .. st.mtime.nsec .. ":" .. st.ctime.sec .. ":" .. st.ctime.nsec .. ":" .. st.ino) or "-"
+end
+local function stat_str(p) return fmt_stat(vim.uv.fs_stat(p)) end
+function config_stamp()
+  local xdg = vim.env.XDG_CONFIG_HOME or (HOME .. "/.config")
+  return table.concat({ stat_str(S.commondir .. "/config"), S.gitdir ~= S.commondir and stat_str(S.gitdir .. "/config.worktree") or "-",
+    stat_str(xdg .. "/git/config"), stat_str(HOME .. "/.gitconfig") }, "\0")
+end
+-- refs are loose files plus packed-refs; stash is left out so stash-only changes keep this cache valid
+function ref_stamp(base, cfg_stamp)
+  if S.reftable or not (S.commondir and S.gitdir) then return nil end
+  local parts = { cfg_stamp or "", tostring(C.recent), base or "", stat_str(S.gitdir .. "/HEAD"), stat_str(S.commondir .. "/packed-refs") }
+  local n, overflow = 0, false
+  local stash_ref = S.commondir .. "/refs/stash"
+  local function walk(dir)
+    if overflow then return end
+    local scan = vim.uv.fs_scandir(dir)
+    if not scan then return end
+    while true do
+      local name, typ = vim.uv.fs_scandir_next(scan)
+      if not name then break end
+      local p = dir .. "/" .. name
+      if p ~= stash_ref then
+        local st, had_stat
+        if not typ then
+          st, had_stat = vim.uv.fs_stat(p), true
+          typ = st and st.type or nil
+        end
+        n = n + 1
+        if n > 512 then overflow = true return end
+        parts[#parts + 1] = p .. "=" .. (had_stat and fmt_stat(st) or stat_str(p))
+        if typ == "directory" then walk(p) end
+      end
+    end
+  end
+  walk(S.commondir .. "/refs")
+  if overflow then return nil end
+  return table.concat(parts, "\0")
+end
+end
+local function head_oid_fast()
+  if S.reftable or not (S.gitdir and S.commondir) then return nil end
+  local h = slurp_uv(S.gitdir .. "/HEAD")
+  h = h and vim.trim(h) or nil
+  if not h then return nil end
+  if h:sub(1, 5) == "ref: " then
+    local ref = vim.trim(h:sub(6))
+    local oid = slurp_uv(S.commondir .. "/" .. ref)
+    if oid then return vim.trim(oid) end
+    local packed = slurp_uv(S.commondir .. "/packed-refs")
+    if not packed then return nil end
+    local needle, pos = " " .. ref, 1
+    while true do
+      local x = packed:find(needle, pos, true)
+      if not x then return nil end
+      local after = x + #needle
+      local b = packed:byte(after)
+      if not b or b == 10 or b == 13 then
+        local start = x - 1
+        while start > 0 and packed:byte(start) ~= 10 and packed:byte(start) ~= 13 do start = start - 1 end
+        start = start + 1
+        oid = packed:sub(start, x - 1)
+        if (#oid == 40 or #oid == 64) and oid:match("^%x+$") then return oid end
+      end
+      pos = x + 1
+    end
+  end
+  if h:match("^%x+$") and (#h == 40 or #h == 64) then return h end
+  return nil
+end
+
 ---------------------------------------------------------------- parsing
 
--- record patterns built once, not per status line
-local REC1, REC2, RECU = "^1" .. (" %S+"):rep(7) .. " (.*)$", "^2" .. (" %S+"):rep(8) .. " (.*)$", "^u" .. (" %S+"):rep(9) .. " (.*)$"
+-- record fields are single spaces apart; paths start after the fixed metadata columns
+local function skip_fields(s, pos, limit, count)
+  local n = 0
+  for i = pos, limit do
+    if s:byte(i) == 32 then
+      n = n + 1
+      if n == count then return i + 1 end
+    end
+  end
+  return limit + 1
+end
 local function parse_status(out)
   local st = { untracked = {}, unstaged = {}, staged = {} }
   out = out or ""
   local i, len = 1, #out
+  local un_n, us_n, st_n = 0, 0, 0
   while i <= len do
     local j = out:find("\0", i, true) or (len + 1)
-    local r, b = out:sub(i, j - 1), out:byte(i)
+    local b = out:byte(i)
     if b == 35 then -- #
-      local k, v = r:match("^# branch%.(%S+) (.*)$")
+      local k, v = out:sub(i, j - 1):match("^# branch%.(%S+) (.*)$")
       if k then st[k] = v end
     elseif b == 63 then -- ?
-      st.untracked[#st.untracked + 1] = { section = "untracked", path = r:sub(3), mode = "?" }
+      un_n = un_n + 1
+      st.untracked[un_n] = { section = "untracked", path = out:sub(i + 2, j - 1), mode = "?" }
     elseif b == 49 or b == 50 then -- 1 2
-      local x, y = r:sub(3, 3), r:sub(4, 4)
-      local path = r:match(b == 49 and REC1 or REC2)
+      local x, y = BYTE_STR[out:byte(i + 2)], BYTE_STR[out:byte(i + 3)]
+      local path = out:sub(skip_fields(out, i, j - 1, b == 49 and 8 or 9), j - 1)
       local orig
       if b == 50 and j < len then
         local q = out:find("\0", j + 1, true) or (len + 1)
         orig, j = out:sub(j + 1, q - 1), q
       end
-      if x ~= "." then st.staged[#st.staged + 1] = { section = "staged", path = path, mode = x, orig = orig } end
-      if y ~= "." then st.unstaged[#st.unstaged + 1] = { section = "unstaged", path = path, mode = y } end
+      if x ~= "." then
+        st_n = st_n + 1
+        st.staged[st_n] = { section = "staged", path = path, mode = x, orig = orig }
+      end
+      if y ~= "." then
+        us_n = us_n + 1
+        st.unstaged[us_n] = { section = "unstaged", path = path, mode = y }
+      end
     elseif b == 117 then -- u
-      st.unstaged[#st.unstaged + 1] = { section = "unstaged", path = r:match(RECU), mode = "U" }
+      us_n = us_n + 1
+      st.unstaged[us_n] = { section = "unstaged", path = out:sub(skip_fields(out, i, j - 1, 10), j - 1), mode = "U" }
     end
     i = j + 1
   end
@@ -486,16 +583,36 @@ end
 local function parse_log(out, marked)
   local t, n = {}, 0
   out = out or ""
-  local i = 1
-  while i <= #out do
+  local i, len = 1, #out
+  while i <= len do
     local j = out:find("\n", i, true)
-    local l = j and out:sub(i, j - 1) or out:sub(i)
-    if l ~= "" then
-      local m
-      if marked then m, l = l:sub(1, 1), l:sub(2) end
-      local g, h, refs_, subj, an, ar = l:match("^(.-)(%x+)\31(.-)\31(.-)\31(.-)\31(.*)$")
-      n = n + 1
-      t[n] = h and { graph = g, hash = h, refs = refs_, subject = subj, author = an, date = ar, mark = m } or { graph = l }
+    local e = j and j - 1 or len
+    if e >= i then
+      local m, pos = nil, i
+      if marked then m, pos = out:sub(i, i), i + 1 end
+      local s1 = out:find("\31", pos, true)
+      if s1 and s1 <= e then
+        local s2 = out:find("\31", s1 + 1, true)
+        local s3 = s2 and out:find("\31", s2 + 1, true) or nil
+        local s4 = s3 and out:find("\31", s3 + 1, true) or nil
+        local q = s1 - 1
+        while q >= pos do
+          local c = out:byte(q)
+          if not ((c >= 48 and c <= 57) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70)) then break end
+          q = q - 1
+        end
+        if s2 and s3 and s4 and s4 <= e and q < s1 - 1 then
+          n = n + 1
+          t[n] = { graph = out:sub(pos, q), hash = out:sub(q + 1, s1 - 1), refs = out:sub(s1 + 1, s2 - 1),
+            subject = out:sub(s2 + 1, s3 - 1), author = out:sub(s3 + 1, s4 - 1), date = out:sub(s4 + 1, e), mark = m }
+        else
+          n = n + 1
+          t[n] = { graph = out:sub(pos, e) }
+        end
+      else
+        n = n + 1
+        t[n] = { graph = out:sub(pos, e) }
+      end
     end
     if not j then break end
     i = j + 1
@@ -508,13 +625,54 @@ local function commit_count(list)
   return n
 end
 
+-- decimal bytes after + in a hunk header; no pattern matching in the diff hot loop
+local function parse_hunk_new(s, pos, limit)
+  local p = pos
+  while p <= limit and s:byte(p) ~= 43 do p = p + 1 end
+  local n
+  p = p + 1
+  while p <= limit do
+    local b = s:byte(p)
+    if b < 48 or b > 57 then break end
+    n = (n or 0) * 10 + b - 48
+    p = p + 1
+  end
+  return n or 1
+end
+
 -- out: git's output, or its lines already split (and trimmed, as lines() does)
 local function parse_diff(out)
   local d, h = { header = {}, hunks = {} }, nil
-  local hn, dn = 0, 0
-  local function line(l)
+  local hn, dn, hd = 0, 0, 0
+  if type(out) == "table" then
+    for i = 1, #out do
+      local l = out[i]
+      if l:byte(1) == 64 and l:byte(2) == 64 then
+        h = { header = l, lines = {}, new = parse_hunk_new(l, 1, #l) }
+        dn = dn + 1
+        d.hunks[dn] = h
+        hn = 0
+      elseif h then
+        hn = hn + 1
+        h.lines[hn] = l
+      else
+        hd = hd + 1
+        d.header[hd] = l
+      end
+    end
+    return d
+  end
+  out = out or ""
+  local first, last = 1, #out
+  while out:byte(first) == 10 do first = first + 1 end
+  while last >= first and out:byte(last) == 10 do last = last - 1 end
+  local i = first
+  while i <= last do
+    local j = out:find("\n", i, true)
+    local e = j and j - 1 or last
+    local l = out:sub(i, e)
     if l:byte(1) == 64 and l:byte(2) == 64 then
-      h = { header = l, lines = {}, new = tonumber(l:match("%+(%d+)")) or 1 }
+      h = { header = l, lines = {}, new = parse_hunk_new(out, i, e) }
       dn = dn + 1
       d.hunks[dn] = h
       hn = 0
@@ -522,13 +680,11 @@ local function parse_diff(out)
       hn = hn + 1
       h.lines[hn] = l
     else
-      d.header[#d.header + 1] = l
+      hd = hd + 1
+      d.header[hd] = l
     end
-  end
-  if type(out) == "table" then
-    for i = 1, #out do line(out[i]) end
-  else
-    scan_lines(out, line)
+    if not j or j > last then break end
+    i = j + 1
   end
   return d
 end
@@ -538,20 +694,38 @@ local function parse_conflicts(path)
   local data = slurp_uv(path) or slurp(path)
   local out = {}
   if not data or not data:find("<<<<<<<", 1, true) then return out end
-  local cur, part, n = nil, nil, 0
-  local i, len = 1, #data
-  while i <= len do
-    local j = data:find("\n", i, true)
-    local l = j and data:sub(i, j - 1) or data:sub(i)
-    n = n + 1
-    local b = l:byte(1)
-    if b == 60 and l:match("^<<<<<<<") then cur, part = { line = n, ours = {}, base = {}, theirs = {} }, "ours"
-    elseif cur and b == 124 and l:match("^|||||||") then part = "base"
-    elseif cur and b == 61 and l:match("^=======$") then part = "theirs"
-    elseif cur and b == 62 and l:match("^>>>>>>>") then out[#out + 1], cur = cur, nil
-    elseif cur then cur[part][#cur[part] + 1] = l end
-    if not j then break end
-    i = j + 1
+  local pos, len, line_no = 1, #data, 1
+  while pos <= len do
+    local idx = data:find("<<<<<<<", pos, true)
+    if not idx then break end
+    local nl = 0
+    for x = pos, idx - 1 do if data:byte(x) == 10 then nl = nl + 1 end end
+    if idx ~= 1 and data:byte(idx - 1) ~= 10 then
+      pos, line_no = idx + 7, line_no + nl
+    else
+      local n = line_no + nl
+      local cur, part = { line = n, ours = {}, base = {}, theirs = {} }, "ours"
+      local i, done = idx, false
+      while i <= len do
+        local j = data:find("\n", i, true)
+        local e = j and j - 1 or len
+        local l = data:sub(i, e)
+        local b = l:byte(1)
+        if i ~= idx and b == 60 and l:sub(1, 7) == "<<<<<<<" then
+          cur, part = { line = n, ours = {}, base = {}, theirs = {} }, "ours"
+        elseif cur and b == 124 and l:sub(1, 7) == "|||||||" then part = "base"
+        elseif cur and b == 61 and l == "=======" then part = "theirs"
+        elseif cur and b == 62 and l:sub(1, 7) == ">>>>>>>" then
+          out[#out + 1] = cur
+          pos, done, line_no = j and j + 1 or (len + 1), true, n + 1
+          break
+        elseif i ~= idx and cur then cur[part][#cur[part] + 1] = l end
+        n = n + 1
+        if not j then pos, line_no = len + 1, n + 1 break end
+        i = j + 1
+      end
+      if not done and pos <= len then pos = idx + 7 end
+    end
   end
   return out
 end
@@ -565,14 +739,31 @@ end
 -- one batched `git diff` per section, split back per file by its `diff --git` header (a typechange
 -- emits two sections with the same header; they concatenate, as a per-file diff would)
 local function split_diff(out)
-  local by, cur = {}, nil
-  scan_lines(out, function(l)
-    local b = l:byte(1)
-    if b == 100 and l:sub(1, 11) == "diff --git " then cur = l; by[cur] = by[cur] or {}
+  local by, cur, cur_t = {}, nil, nil
+  out = out or ""
+  local first, last = 1, #out
+  while out:byte(first) == 10 do first = first + 1 end
+  while last >= first and out:byte(last) == 10 do last = last - 1 end
+  local i, cur_n = first, 0
+  while i <= last do
+    local j = out:find("\n", i, true)
+    local e = j and j - 1 or last
+    local b = out:byte(i)
+    if b == 100 and out:sub(i, i + 10) == "diff --git " then
+      cur = out:sub(i, e)
+      if not by[cur] then by[cur], cur_n = {}, 0 else cur_n = #by[cur] end
+      cur_t = by[cur]
     -- no file's part: a combined diff (unmerged), "* Unmerged path x", diff.submodule=log's summary
-    elseif cur and ((b == 100 and l:sub(1, 5) == "diff ") or (b == 42 and l:sub(1, 16) == "* Unmerged path ") or (b == 83 and l:sub(1, 10) == "Submodule ")) then cur = nil end
-    if cur then by[cur][#by[cur] + 1] = l end
-  end)
+    elseif cur and ((b == 100 and out:sub(i, i + 4) == "diff ") or (b == 42 and out:sub(i, i + 15) == "* Unmerged path ") or (b == 83 and out:sub(i, i + 9) == "Submodule ")) then
+      cur, cur_t = nil, nil
+    end
+    if cur then
+      cur_n = cur_n + 1
+      cur_t[cur_n] = out:sub(i, e)
+    end
+    if not j or j > last then break end
+    i = j + 1
+  end
   return by
 end
 
@@ -600,8 +791,14 @@ local function split_diff_raw(out)
     local raw = out:sub(pos, (stop or (#out + 1)) - 1)
     while raw:byte(-1) == 10 do raw = raw:sub(1, -2) end
     by[header] = by[header] and (by[header] .. "\n" .. raw) or raw
-    local q = out:find("\ndiff --git ", stop or line_end, true)
-    pos = q and q + 1 or nil
+    if stop and out:sub(stop + 1, stop + 11) == "diff --git " then
+      pos = stop + 1
+    elseif stop then
+      local q = out:find("\ndiff --git ", stop, true)
+      pos = q and q + 1 or nil
+    else
+      pos = nil
+    end
   end
   return by
 end
@@ -644,14 +841,19 @@ local function untracked_read(f, full, st)
     if st.size == 0 then
       data = ""
     else
-      local parts, off = {}, 0
-      while off < st.size do
-        local chunk = vim.uv.fs_read(fd, st.size - off, off)
-        if not chunk or #chunk == 0 then break end
-        parts[#parts + 1] = chunk
-        off = off + #chunk
+      local chunk = vim.uv.fs_read(fd, st.size, 0)
+      if chunk and #chunk == st.size then
+        data = chunk
+      else
+        local parts, off = { chunk or "" }, chunk and #chunk or 0
+        while off < st.size do
+          chunk = vim.uv.fs_read(fd, st.size - off, off)
+          if not chunk or #chunk == 0 then break end
+          parts[#parts + 1] = chunk
+          off = off + #chunk
+        end
+        data = table.concat(parts)
       end
-      data = table.concat(parts)
     end
     vim.uv.fs_close(fd)
     mode = bit.band(st.mode, 64) ~= 0 and "100755" or "100644"
@@ -664,7 +866,8 @@ local function untracked_read(f, full, st)
     return { header = header, hunks = {} }
   end
   -- git ends a name with a space in a tab, so patch tools know where it stops
-  vim.list_extend(header, { "--- /dev/null", "+++ b/" .. f.path .. (f.path:find(" ", 1, true) and "\t" or "") })
+  header[#header + 1] = "--- /dev/null"
+  header[#header + 1] = "+++ b/" .. f.path .. (f.path:find(" ", 1, true) and "\t" or "")
   if data:find("\r", 1, true) then data = data:gsub("\r\n", "\n") end -- as vim.system's text mode does to git's output
   local nl = data:sub(-1) == "\n"
   local ls, n, i = {}, 0, 1
@@ -678,8 +881,8 @@ local function untracked_read(f, full, st)
     i = j + 1
   end
   if not nl then ls[#ls + 1] = "\\ No newline at end of file" end
-  local n = #ls - (nl and 0 or 1)
-  return { header = header, hunks = { { header = n == 1 and "@@ -0,0 +1 @@" or ("@@ -0,0 +1," .. n .. " @@"), lines = ls, new = 1 } } }
+  local lc = #ls - (nl and 0 or 1)
+  return { header = header, hunks = { { header = lc == 1 and "@@ -0,0 +1 @@" or ("@@ -0,0 +1," .. lc .. " @@"), lines = ls, new = 1 } } }
 end
 
 local STAMP = setmetatable({}, { __mode = "k" }) -- diff -> the stat it was read at; weak: dies with the diff
@@ -691,8 +894,8 @@ local function untracked_diff(f, cache, old)
   local st = vim.uv.fs_lstat(full)
   if not st then return empty end -- gone since status ran
   -- unchanged on disk: the last result stands, no read/split/compare of the whole file every refresh
-  local stamp = st.size .. ":" .. st.mtime.sec .. ":" .. st.mtime.nsec .. ":" .. st.ino .. ":" .. st.mode
-  if old and STAMP[old] == stamp then return old end
+  local stamp = stat_tuple(st)
+  if old and stat_eq(STAMP[old], stamp) then return old end
   local d = untracked_read(f, full, st)
   if d then STAMP[d] = stamp end
   return d
@@ -755,27 +958,29 @@ local BUSY = { { "rebase", "rebase" }, { "merge", "merge" }, { "pick", "cherry-p
 -- one file's expanded diff as shareable line/highlight arrays plus one span per hunk. Rows in SH are
 -- relative to the block start; spans resolve a row to its item lazily, so big diffs allocate no R row tables
 local function diff_seg(hunks)
-  local SL, SH, spans = {}, {}, {}
-  local shn = 0
+  local total = 0
+  for _, h in ipairs(hunks or {}) do total = total + 1 + #h.lines end
+  local SL, SH, spans = new_tab(total, 0), new_tab(total * 2, 0), new_tab(#(hunks or {}), 0)
+  local n, shn, sn = 0, 0, 0
   for hi, h in ipairs(hunks or {}) do
-    local off = #SL + 1
-    spans[#spans + 1] = { off = off, len = 1 + #h.lines, hunk = h, hi = hi }
-    local n = #SL
+    sn = sn + 1
+    spans[sn] = { off = n + 1, len = 1 + #h.lines, hunk = h, hi = hi }
     if #h.header > 0 then
       SH[shn + 1], SH[shn + 2], SH[shn + 3] = n, #h.header, "GitHunkHeader"
       shn = shn + 3
     end
-    SL[n + 1] = h.header
-    for i, l in ipairs(h.lines) do
+    n = n + 1
+    SL[n] = h.header
+    for _, l in ipairs(h.lines) do
       -- hot loop (one per diff line): no chunk tables and no sub() string
       local c = l:byte(1)
-      n = #SL
       local g = c == 43 and "GitDiffAdd" or c == 45 and "GitDiffDelete" or nil -- + -
       if g then
         SH[shn + 1], SH[shn + 2], SH[shn + 3] = n, #l, g
         shn = shn + 3
       end
-      SL[n + 1] = l
+      n = n + 1
+      SL[n] = l
     end
   end
   return SL, SH, spans
@@ -809,27 +1014,13 @@ local function attach_spans(R, file_spans, make_item)
   end })
 end
 
+local DECOR, PREV_PAINT, DECOR_MIN, BLOCKS = {}, {}, 1000, {}
+vim.api.nvim_create_autocmd("BufWipeout", { callback = function(e) DECOR[e.buf], PREV_PAINT[e.buf], BLOCKS[e.buf] = nil, nil, nil end })
 -- write lines/highlights to buf, touching only the lines that changed (keeps the cursor and is cheap)
-local function paint(buf, L, H)
-  local clear_ns, set_extmark = vim.api.nvim_buf_clear_namespace, vim.api.nvim_buf_set_extmark
-  local old = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
-  local p, s = 0, 0
-  while p < #old and p < #L and old[p + 1] == L[p + 1] do p = p + 1 end
-  while s < #old - p and s < #L - p and old[#old - s] == L[#L - s] do s = s + 1 end
-  if p == #old and p == #L then return end -- identical: keep lines and highlights
-  local old_n, new_n, full = #old, #L, p == 0 and s == 0
-  -- drop the replaced lines' marks first: deleted lines would pile them onto row p, and moving then
-  -- clearing 50k of those (collapsing a big diff) was ~40ms
-  if full then clear_ns(buf, ns, 0, -1) elseif p < old_n - s then clear_ns(buf, ns, p, old_n - s) end
-  vim.bo[buf].modifiable = true
-  local slice = full and L or (p + 1 > new_n - s and {} or vim.list_slice(L, p + 1, new_n - s))
-  vim.api.nvim_buf_set_lines(buf, p, old_n - s, false, slice)
-  vim.bo[buf].modifiable = false
-  -- unchanged lines keep their extmarks (they move with the text); marks of replaced lines collapse
-  -- onto row p, so the redone range always includes it
-  local e = full and new_n or math.max(new_n - s, p + 1)
-  if not full then clear_ns(buf, ns, p, e) end
+local function apply_marks(buf, target_ns, H, p, e, ephemeral)
+  local set_extmark = vim.api.nvim_buf_set_extmark
   local opt = {}
+  if ephemeral then opt.ephemeral = true end
   local first = 1
   if p > 0 then -- H is in row order: skip everything ending above the replaced range
     local lo, hi = 1, #H
@@ -860,38 +1051,118 @@ local function paint(buf, L, H)
           local row = base + seg[i]
           if row >= e then break end
           opt.end_col, opt.hl_group = seg[i + 1], seg[i + 2]
-          set_extmark(buf, ns, row, 0, opt)
+          set_extmark(buf, target_ns, row, 0, opt)
         end
       end
     elseif h[1] >= p then
       opt.end_col, opt.hl_group = h[3], h[4]
-      set_extmark(buf, ns, h[1], h[2], opt)
+      set_extmark(buf, target_ns, h[1], h[2], opt)
     end
   end
+end
+vim.api.nvim_set_decoration_provider(ns, {
+  on_win = function(_, _, buf, topline, botline)
+    local H = DECOR[buf]
+    if not H or #H == 0 then return false end
+    apply_marks(buf, ns, H, topline, botline + 1, true)
+    return false
+  end,
+})
+local function paint(buf, L, H)
+  local clear_ns = vim.api.nvim_buf_clear_namespace
+  local tick = vim.api.nvim_buf_get_changedtick(buf)
+  local prev = PREV_PAINT[buf]
+  local old
+  if prev and prev.tick == tick then
+    vim.api.nvim_buf_get_lines(buf, 0, 0, false) -- keeps no-op paints observable without copying the buffer
+    old = #prev.L > 0 and prev.L or { "" } -- a buffer never truly has zero lines
+  else
+    old = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  end
+  local use_decor = #L > DECOR_MIN
+  local p, s = 0, 0
+  while p < #old and p < #L and old[p + 1] == L[p + 1] do p = p + 1 end
+  while s < #old - p and s < #L - p and old[#old - s] == L[#L - s] do s = s + 1 end
+  if p == #old and p == #L and (prev and prev.decor or false) == use_decor then
+    if use_decor then DECOR[buf] = H end
+    PREV_PAINT[buf] = { tick = tick, L = L, decor = use_decor }
+    return
+  end
+  local old_n, new_n, full = #old, #L, p == 0 and s == 0
+  if use_decor then
+    if not (prev and prev.decor) then clear_ns(buf, ns, 0, -1) end
+    vim.bo[buf].modifiable = true
+    local slice = full and L or (p + 1 > new_n - s and {} or vim.list_slice(L, p + 1, new_n - s))
+    vim.api.nvim_buf_set_lines(buf, p, old_n - s, false, slice)
+    vim.bo[buf].modifiable = false
+    DECOR[buf] = H
+  else
+    if prev and prev.decor then DECOR[buf] = nil; full = true; p, s = 0, 0 end
+    -- drop the replaced lines' marks first: deleted lines would pile them onto row p, and moving then
+    -- clearing 50k of those (collapsing a big diff) was ~40ms
+    if full then clear_ns(buf, ns, 0, -1) elseif p < old_n - s then clear_ns(buf, ns, p, old_n - s) end
+    vim.bo[buf].modifiable = true
+    local slice = full and L or (p + 1 > new_n - s and {} or vim.list_slice(L, p + 1, new_n - s))
+    vim.api.nvim_buf_set_lines(buf, p, old_n - s, false, slice)
+    vim.bo[buf].modifiable = false
+    -- unchanged lines keep their extmarks (they move with the text); marks of replaced lines collapse
+    -- onto row p, so the redone range always includes it
+    local e = full and new_n or math.max(new_n - s, p + 1)
+    if not full then clear_ns(buf, ns, p, e) end
+    apply_marks(buf, ns, H, p, e, false)
+  end
+  PREV_PAINT[buf] = { tick = vim.api.nvim_buf_get_changedtick(buf), L = L, decor = use_decor }
 end
 
 -- builder: add({ {text, hl?}, ... }, item)
 local function builder()
   local L, H, R = {}, {}, {}
+  local ln, hn = 0, 0
   local function add(chunks, item)
-    local col = 0
-    if #chunks == 1 then
-      local c, row = chunks[1], #L
-      L[row + 1] = c[1]
-      if c[2] and #c[1] > 0 then H[#H + 1] = { row, 0, #c[1], c[2] } end
-      R[row + 1] = item
+    local cn = #chunks
+    if cn == 1 then
+      local c = chunks[1]
+      ln = ln + 1
+      L[ln] = c[1]
+      if c[2] and #c[1] > 0 then
+        hn = hn + 1
+        H[hn] = { ln - 1, 0, #c[1], c[2] }
+      end
+      R[ln] = item
       return
     end
-    local t = {}
-    for _, c in ipairs(chunks) do
-      t[#t + 1] = c[1]
-      if c[2] and #c[1] > 0 then H[#H + 1] = { #L, col, col + #c[1], c[2] } end
+    local col = 0
+    if cn == 2 then
+      local a, c = chunks[1], chunks[2]
+      if a[2] and #a[1] > 0 then
+        hn = hn + 1
+        H[hn] = { ln, 0, #a[1], a[2] }
+      end
+      col = #a[1]
+      if c[2] and #c[1] > 0 then
+        hn = hn + 1
+        H[hn] = { ln, col, col + #c[1], c[2] }
+      end
+      ln = ln + 1
+      L[ln] = a[1] .. c[1]
+      R[ln] = item
+      return
+    end
+    local t = new_tab(cn, 0)
+    for i, c in ipairs(chunks) do
+      t[i] = c[1]
+      if c[2] and #c[1] > 0 then
+        hn = hn + 1
+        H[hn] = { ln, col, col + #c[1], c[2] }
+      end
       col = col + #c[1]
     end
-    L[#L + 1] = table.concat(t)
-    R[#L] = item
+    ln = ln + 1
+    L[ln] = table.concat(t)
+    R[ln] = item
   end
-  return add, L, H, R
+  local function sync() ln, hn = #L, #H end -- render splices cached diff rows directly into L/H
+  return add, L, H, R, sync
 end
 
 local function refchunks(refs_, ch, set)
@@ -928,9 +1199,16 @@ local function text_width(win)
   return info and (info.width - info.textoff) or vim.o.columns
 end
 
-local function strwidth(s) return not s:find("[^\32-\126]") and #s or vim.api.nvim_strwidth(s) end
+local function is_ascii(s)
+  for i = 1, #s do
+    local b = s:byte(i)
+    if b < 32 or b > 126 then return false end
+  end
+  return true
+end
+local function strwidth(s) return is_ascii(s) and #s or vim.api.nvim_strwidth(s) end
 local function cut(str, n)
-  if not str:find("[^\32-\126]") then
+  if is_ascii(str) then
     if #str <= n then return str end
     return n < 1 and "" or (str:sub(1, n - 1) .. "…")
   end
@@ -981,66 +1259,72 @@ end
 -- graph columns cycle GitGraph1..6 so parallel branches stay apart; author/age form one aligned column
 -- and subjects are cut with … so a row never wraps in `avail` columns
 local GRAPH_HL = { "GitGraph1", "GitGraph2", "GitGraph3", "GitGraph4", "GitGraph5", "GitGraph6" }
+local function commit_ap(ch, cn, pw, x, hl)
+  cn = cn + 1
+  ch[cn] = { x, hl }
+  return cn, pw + strwidth(x)
+end
 local function add_commits(add, list, set, k, avail)
-  local rows, w, rw, kw, aw = {}, 0, 0, 0, 0
+  local rows, w, rw, kw, aw = new_tab(#list, 0), 0, 0, 0, 0
   local now = os.time()
   for _, c in ipairs(list) do
     if c.hash and not c.detail then c.kind, c.detail = kind_of(c.subject) end
+    c.dw, c.aw_c = strwidth(c.detail or ""), strwidth(c.author or "")
     kw = math.max(kw, #(c.kind or ""))
-    aw = math.max(aw, strwidth(c.author or ""))
+    aw = math.max(aw, c.aw_c)
   end
   aw = math.min(aw, 16) -- one long name must not widen every row and squeeze the subjects
+  local kw_fmt = kw > 0 and ("%-" .. kw .. "s") or nil
   for i, c in ipairs(list) do
-    local ch, g, pw = {}, c.graph or "", 0
-    local function ap(x, hl)
-      ch[#ch + 1] = { x, hl }
-      pw = pw + strwidth(x)
-    end
+    local ch, g, pw, cn = new_tab(16, 0), c.graph or "", 0, 0
     local j = 1
     while j <= #g do
-      local x = g:sub(j, j)
-      if x == " " then
+      local b = g:byte(j)
+      if b == 32 then
         local q = j
-        while q <= #g and g:sub(q, q) == " " do q = q + 1 end
-        ap(g:sub(j, q - 1))
+        while q <= #g and g:byte(q) == 32 do q = q + 1 end
+        cn, pw = commit_ap(ch, cn, pw, SPACES[q - j])
         j = q
       else
-        ap(x, x == "*" and "GitGraphCommit" or GRAPH_HL[math.floor((j - 1) / 2) % 6 + 1])
+        local x = BYTE_STR[b] or g:sub(j, j)
+        cn, pw = commit_ap(ch, cn, pw, x, x == "*" and "GitGraphCommit" or GRAPH_HL[math.floor((j - 1) / 2) % 6 + 1])
         j = j + 1
       end
     end
     local right
     if c.hash then
-      ap(c.hash, "GitObjectId")
-      ap(" ")
-      if kw > 0 then
-        ap(("%-" .. kw .. "s"):format(c.kind or ""), kind_hl(c.kind))
-        ap(" ")
+      cn, pw = commit_ap(ch, cn, pw, c.hash, "GitObjectId")
+      cn, pw = commit_ap(ch, cn, pw, " ")
+      if kw_fmt then
+        cn, pw = commit_ap(ch, cn, pw, kw_fmt:format(c.kind or ""), kind_hl(c.kind))
+        cn, pw = commit_ap(ch, cn, pw, " ")
       end
       -- refs in git's own (…) so they never read as part of the message
-      local rc = {}
-      refchunks(c.refs, rc, set)
-      if #rc > 0 then
-        rc[#rc] = nil
-        -- refs get at most a third of the row: long branch names never wrap it
-        local left, kept = math.max(math.floor((avail or vim.o.columns) / 3), 12), {}
-        for _, x in ipairs(rc) do
-          if left <= 0 then break end
-          local t = cut(x[1], left)
-          kept[#kept + 1], left = { t, x[2] }, left - strwidth(t)
-          if t ~= x[1] then break end
+      if c.refs and c.refs ~= "" then
+        local rc = {}
+        refchunks(c.refs, rc, set)
+        if #rc > 0 then
+          rc[#rc] = nil
+          -- refs get at most a third of the row: long branch names never wrap it
+          local left, kept = math.max(math.floor((avail or vim.o.columns) / 3), 12), {}
+          for _, x in ipairs(rc) do
+            if left <= 0 then break end
+            local t = cut(x[1], left)
+            kept[#kept + 1], left = { t, x[2] }, left - strwidth(t)
+            if t ~= x[1] then break end
+          end
+          if kept[#kept][1] == " " then kept[#kept] = nil end
+          rc = kept
+          cn, pw = commit_ap(ch, cn, pw, "(", "GitSubtleText")
+          for _, x in ipairs(rc) do cn, pw = commit_ap(ch, cn, pw, x[1], x[2]) end
+          cn, pw = commit_ap(ch, cn, pw, ") ", "GitSubtleText")
         end
-        if kept[#kept][1] == " " then kept[#kept] = nil end
-        rc = kept
-        ap("(", "GitSubtleText")
-        for _, x in ipairs(rc) do ap(x[1], x[2]) end
-        ap(") ", "GitSubtleText")
       end
-      right = (aw > 0 and (" "):rep(aw + 1) or "") .. "   "
+      right = (aw > 0 and SPACES[aw + 1] or "") .. "   "
       rw = math.max(rw, #right)
     end
     rows[i] = { ch, pw, right }
-    if c.hash then w = math.max(w, pw + strwidth(c.detail)) end
+    if c.hash then w = math.max(w, pw + c.dw) end
   end
   w = math.min(w, 90, (avail or vim.o.columns) - rw - 2) -- column for author/age; never pushed off screen
   for i, c in ipairs(list) do
@@ -1048,11 +1332,12 @@ local function add_commits(add, list, set, k, avail)
     if c.hash then
       local subj = cut(c.detail, w - pw)
       ch[#ch + 1] = { subj }
-      ch[#ch + 1] = { (" "):rep(math.max(w - pw - strwidth(subj), 0) + 2) }
+      ch[#ch + 1] = { SPACES[math.max(w - pw - strwidth(subj), 0) + 2] }
       local a = cut(c.author or "", aw)
       if aw > 0 then
+        local awidth = a == c.author and c.aw_c or strwidth(a)
         ch[#ch + 1] = { a, "GitGraphAuthor" }
-        ch[#ch + 1] = { (" "):rep(aw - strwidth(a) + 1) }
+        ch[#ch + 1] = { SPACES[aw - awidth + 1] }
       end
       ch[#ch + 1] = { ("%3s"):format(age(c.date, now)), "GitSubtleText" }
     end
@@ -1083,11 +1368,15 @@ end
 
 local function render(focus)
   local buf, d = S.buf, S.data
-  if not (d and buf and vim.api.nvim_buf_is_valid(buf)) then return end
+  if not (buf and vim.api.nvim_buf_is_valid(buf)) then return end
+  if not d then -- first refresh still running: say so instead of a blank (or the previous repo's) buffer
+    S.rows[buf] = {}
+    return paint(buf, { "Loading…" }, { { 0, 0, #"Loading…", "Comment" } })
+  end
   local win = vim.fn.bufwinid(buf)
   local cur = win ~= -1 and vim.api.nvim_win_get_cursor(win)[1] or 1
   local want = focus or key((S.rows[buf] or {})[cur])
-  local add, L, H, R = builder()
+  local add, L, H, R, sync = builder()
   local R_spans = {}
   local width = text_width(win)
   local st, sub = d.st, "GitSubtleText"
@@ -1108,10 +1397,13 @@ local function render(focus)
   for i, chunks in ipairs(pr or {}) do add(cat({ { i == 1 and "PR:       " or "          ", sub } }, chunks)) end
   for _, x in ipairs(d.radar or {}) do
     local fs = x.files
-    local names = table.concat(vim.list_slice(fs, 1, 3), ", ") .. (#fs > 3 and (" +" .. (#fs - 3)) or "")
+    local first = {}
+    for i = 1, math.min(#fs, 3) do first[i] = fs[i] end
+    local names = table.concat(first, ", ") .. (#fs > 3 and (" +" .. (#fs - 3)) or "")
     add({ { "Conflict: ", sub }, { x.target, "GitRemote" }, { (" · %d file%s · "):format(#fs, #fs > 1 and "s" or ""), sub },
       { names, "GitChangeUnmerged" } })
   end
+  if S.fetch.job then add({ { "Fetch:    ", sub }, { "fetching…", "Comment" } }) end
   local busy, s = {}, state()
   for _, b in ipairs(BUSY) do if s[b[1]] then busy[#busy + 1] = b[2] end end
   if #busy > 0 then add({ { "State:    ", sub }, { table.concat(busy, ", ") .. " in progress", "GitChangeUnmerged" } }) end
@@ -1181,10 +1473,29 @@ local function render(focus)
     for i, l in ipairs(seg.L) do L[n + i] = l end
     if #seg.L > 0 then R_spans[#R_spans + 1] = { s = n + 1, e = n + #seg.L, f = f, diff = diff, spans = seg.spans } end
     if #seg.H > 0 then H[#H + 1] = { n, seg = seg.H, n = #seg.L } end
+    sync()
   end
 
   local function files(list) for _, f in ipairs(list) do file(f) end end
-  local function commits(list, k) add_commits(add, list, d.remoteset, k, width) end
+  local function commits(list, k)
+    local minute = math.floor(os.time() / 60)
+    S.commit_render = S.commit_render or {}
+    local cr = S.commit_render[k]
+    if not (cr and cr.list == list and cr.set == d.remoteset and cr.width == width and cr.minute == minute) then
+      local ca, cl, chh, crr = builder()
+      add_commits(ca, list, d.remoteset, k, width)
+      cr = { list = list, set = d.remoteset, width = width, minute = minute, L = cl, H = chh, R = crr }
+      S.commit_render[k] = cr
+    end
+    local base = #L
+    for i = 1, #cr.L do L[base + i] = cr.L[i] end
+    for i = 1, #cr.H do
+      local h = cr.H[i]
+      H[#H + 1] = { h[1] + base, h[2], h[3], h[4] }
+    end
+    for i, it in pairs(cr.R) do R[base + i] = it end -- commit row items keep their section and hash
+    sync()
+  end
   section("untracked", "Untracked files", st.untracked, files)
   section("unstaged", "Unstaged changes", st.unstaged, files)
   section("staged", "Staged changes", st.staged, files)
@@ -1503,17 +1814,7 @@ end
 -- 200k commits, 670ms vs 5ms on every refresh. Fresh clones have none until gc runs.
 -- Objects live in the common dir: a linked worktree's gitdir points there through its commondir file
 local function has_commit_graph()
-  local common = S.commondir
-  if not common then
-    local h
-    common, h = S.gitdir, io.open(S.gitdir .. "/commondir")
-    if h then
-      local c = vim.trim(h:read("*a"))
-      h:close()
-      common = c:sub(1, 1) == "/" and c or (S.gitdir .. "/" .. c)
-    end
-  end
-  local info = common .. "/objects/info/"
+  local info = S.commondir .. "/objects/info/"
   return vim.uv.fs_stat(info .. "commit-graph") ~= nil or vim.uv.fs_stat(info .. "commit-graphs/commit-graph-chain") ~= nil
 end
 
@@ -1531,6 +1832,125 @@ local function whole_section(sec, n)
   return true
 end
 
+local DIFF_STAMP = setmetatable({}, { __mode = "k" })
+local CONFLICT_STAMP = setmetatable({}, { __mode = "k" })
+local function diff_cached(k, f, idx_st, hoid)
+  local old = S.diffs[k]
+  if not old then return nil end
+  if f.mode == "U" then
+    local fst = stat_tuple(vim.uv.fs_lstat(S.root .. "/" .. f.path))
+    return stat_eq(CONFLICT_STAMP[old], fst) and old or nil, fst
+  end
+  local ds = DIFF_STAMP[old]
+  if not ds or ds.mode ~= f.mode or ds.orig ~= f.orig then return nil end
+  if f.section == "staged" then
+    if hoid and idx_st and ds.sec == "staged" and ds.hoid == hoid and stat_eq(ds.idx, idx_st) then return old end
+  elseif f.section == "unstaged" then
+    if idx_st and ds.sec == "unstaged" and stat_eq(ds.idx, idx_st) then
+      local fst = stat_tuple(vim.uv.fs_lstat(S.root .. "/" .. f.path))
+      if stat_eq(ds.file, fst) then return old, fst end
+      return nil, fst
+    end
+  end
+  return nil
+end
+local function stamp_diff(d, f, idx_st, hoid, fst)
+  if not (d and (f.section == "staged" or f.section == "unstaged")) then return end
+  if f.section == "unstaged" and fst == nil then fst = stat_tuple(vim.uv.fs_lstat(S.root .. "/" .. f.path)) end
+  DIFF_STAMP[d] = { sec = f.section, hoid = hoid, idx = idx_st, mode = f.mode, orig = f.orig, file = fst }
+end
+-- queue only diffs whose inputs moved; unchanged expanded files keep their parsed object (and render rows)
+local function queue_open_diffs(steps, diffs, idx_st, hoid)
+  local function step(args, fn) steps[#steps + 1] = { args, fn } end
+  local function keep(k, new)
+    local old = S.diffs[k]
+    return old and (old == new or same_diff(old, new)) and old or new
+  end
+  local function queue_one(k, f, fst)
+    step(diff_args(f), function(r)
+      local old = S.diffs[k]
+      if old and RAW[old] == r.stdout then
+        diffs[k] = old
+        stamp_diff(old, f, idx_st, hoid, fst)
+      else
+        local parsed = keep(k, parse_diff(r.stdout))
+        RAW[parsed] = r.stdout
+        stamp_diff(parsed, f, idx_st, hoid, fst)
+        diffs[k] = parsed
+      end
+    end)
+  end
+  local batch, attr_cache = { unstaged = {}, staged = {} }, {}
+  for k, f in pairs(S.open) do
+    if f.mode == "U" then
+      local fst = stat_tuple(vim.uv.fs_lstat(S.root .. "/" .. f.path))
+      local old = S.diffs[k]
+      if old and stat_eq(CONFLICT_STAMP[old], fst) then
+        diffs[k] = old
+      else
+        local d = { conflicts = parse_conflicts(S.root .. "/" .. f.path) }
+        CONFLICT_STAMP[d] = fst
+        diffs[k] = d
+      end
+    elseif f.section == "untracked" then
+      local native = untracked_diff(f, attr_cache, S.diffs[k])
+      if native then diffs[k] = keep(k, native) else queue_one(k, f) end
+    else
+      local cached, fst = diff_cached(k, f, idx_st, hoid)
+      if cached then
+        diffs[k] = cached
+      elseif batch[f.section] and batchable(f) then
+        table.insert(batch[f.section], { k, f, fst })
+      else
+        queue_one(k, f, fst)
+      end
+    end
+  end
+  for sec, fs in pairs(batch) do
+    if #fs > 0 then
+      local whole = whole_section(sec, #fs)
+      local args = cat({ "-c", "core.quotePath=false", "diff", "--src-prefix=a/", "--dst-prefix=b/" },
+        sec == "staged" and { "--cached" } or {}, whole and { "--no-renames" } or { "--" })
+      if not whole then for _, e in ipairs(fs) do vim.list_extend(args, { e[2].path, e[2].orig }) end end
+      local keys = {}
+      for i, e in ipairs(fs) do keys[i] = e[1] end
+      local sig = table.concat(keys, "\0")
+      step(args, function(r)
+        local prev = S.raw_diff[sec]
+        if prev and prev.raw == r.stdout and prev.sig == sig then
+          local fresh = true
+          for _, e in ipairs(fs) do
+            local old = S.diffs[e[1]]
+            if not (old and RAW[old]) then fresh = false break end
+          end
+          if fresh then
+            for _, e in ipairs(fs) do
+              diffs[e[1]] = S.diffs[e[1]]
+              stamp_diff(diffs[e[1]], e[2], idx_st, hoid, e[3])
+            end
+            return
+          end
+        end
+        S.raw_diff[sec] = { raw = r.stdout, sig = sig }
+        local by = split_diff_raw(r.stdout)
+        for _, e in ipairs(fs) do
+          local raw = by[diff_header(e[2])] or ""
+          local old = S.diffs[e[1]]
+          if old and RAW[old] == raw then
+            diffs[e[1]] = old
+            stamp_diff(old, e[2], idx_st, hoid, e[3])
+          else
+            local parsed = keep(e[1], parse_diff(raw))
+            RAW[parsed] = raw
+            stamp_diff(parsed, e[2], idx_st, hoid, e[3])
+            diffs[e[1]] = parsed
+          end
+        end
+      end)
+    end
+  end
+end
+
 function M.refresh()
   local buf = S.buf
   if not (S.root and buf and vim.api.nvim_buf_is_valid(buf)) then return end
@@ -1540,22 +1960,31 @@ function M.refresh()
   local function step(args, fn) steps[#steps + 1] = { args, fn } end
   local function ok(r) return r.code == 0 and vim.trim(r.stdout) or nil end
   step({ "--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z" }, function(r) d.st = parse_status(r.stdout) end)
-  step({ "log", "--graph", "-n", tostring(C.recent), "--format=" .. LOGFMT }, function(r) d.recent = parse_log(r.stdout) end)
-  step({ "log", "-n", "256", "--left-right", "--format=%m" .. LOGFMT, "HEAD...@{upstream}" }, function(r)
-    d.unpulled, d.unpushed = {}, {}
-    for _, c in ipairs(parse_log(r.stdout, true)) do table.insert(c.mark == ">" and d.unpulled or d.unpushed, c) end
-  end)
-  step({ "show", "-s", "--format=%H%x1f%s", "@{upstream}" }, function(r)
-    local oid, subject = (ok(r) or ""):match("^(%x+)\31(.*)$")
-    d.up_subject = subject
-    if oid and d.st.upstream then d.oids[d.st.upstream] = oid end -- for the radar's cache
-  end)
+  local cfg_stamp = S.commondir and config_stamp() or nil
   local base = not C.simple and S.base
-  if base then
-    step({ "rev-parse", "--verify", "-q", base .. "^{commit}" }, function(r) d.oids[base] = ok(r) end)
+  local rstamp = ref_stamp(base, cfg_stamp)
+  local rc = rstamp and S.ref_cache and S.ref_cache.stamp == rstamp and S.ref_cache or nil
+  if rc then
+    d.recent, d.unpulled, d.unpushed = rc.recent, rc.unpulled, rc.unpushed
+    d.up_subject, d.push, d.push_subject = rc.up_subject, rc.push, rc.push_subject
+    for k, v in pairs(rc.oids) do d.oids[k] = v end
+  else
+    step({ "log", "--graph", "-n", tostring(C.recent), "--format=" .. LOGFMT }, function(r) d.recent = parse_log(r.stdout) end)
+    step({ "log", "-n", "256", "--left-right", "--format=%m" .. LOGFMT, "HEAD...@{upstream}" }, function(r)
+      d.unpulled, d.unpushed = {}, {}
+      for _, c in ipairs(parse_log(r.stdout, true)) do table.insert(c.mark == ">" and d.unpulled or d.unpushed, c) end
+    end)
+    step({ "show", "-s", "--format=%H%x1f%s", "@{upstream}" }, function(r)
+      local oid, subject = (ok(r) or ""):match("^(%x+)\31(.*)$")
+      d.up_subject = subject
+      if oid and d.st.upstream then d.oids[d.st.upstream] = oid end -- for the radar's cache
+    end)
+    if base then
+      step({ "rev-parse", "--verify", "-q", base .. "^{commit}" }, function(r) d.oids[base] = ok(r) end)
+    end
+    step({ "rev-parse", "--abbrev-ref", "@{push}" }, function(r) d.push = ok(r) end)
+    step({ "show", "-s", "--format=%s", "@{push}" }, function(r) d.push_subject = ok(r) end)
   end
-  step({ "rev-parse", "--abbrev-ref", "@{push}" }, function(r) d.push = ok(r) end)
-  step({ "show", "-s", "--format=%s", "@{push}" }, function(r) d.push_subject = ok(r) end)
   local stash_step, stash_stamp = true, nil
   if not S.reftable and S.commondir then
     local logst = vim.uv.fs_stat(S.commondir .. "/logs/refs/stash")
@@ -1580,15 +2009,20 @@ function M.refresh()
       if stash_stamp then S.stash_cache = { stamp = stash_stamp, list = d.stashes } end
     end)
   end
-  step({ "remote", "-v" }, function(r)
-    d.remotes, d.remoteset, d.owners = {}, {}, {}
-    for _, l in ipairs(lines(r.stdout)) do
-      local name, url = l:match("^(%S+)%s+(%S+)")
-      if name and not d.remoteset[name] then d.remotes[#d.remotes + 1], d.remoteset[name] = name, true end
-      local owner = url and url:gsub("/+$", ""):match("[:/]([^/:]+)/[^/:]+$")
-      if owner then d.owners[owner:lower()] = true end
-    end
-  end)
+  if cfg_stamp and S.remote_cache and S.remote_cache.stamp == cfg_stamp then
+    d.remotes, d.remoteset, d.owners = S.remote_cache.remotes, S.remote_cache.remoteset, S.remote_cache.owners
+  else
+    step({ "remote", "-v" }, function(r)
+      d.remotes, d.remoteset, d.owners = {}, {}, {}
+      for _, l in ipairs(lines(r.stdout)) do
+        local name, url = l:match("^(%S+)%s+(%S+)")
+        if name and not d.remoteset[name] then d.remotes[#d.remotes + 1], d.remoteset[name] = name, true end
+        local owner = url and url:gsub("/+$", ""):match("[:/]([^/:]+)/[^/:]+$")
+        if owner then d.owners[owner:lower()] = true end
+      end
+      if cfg_stamp then S.remote_cache = { stamp = cfg_stamp, remotes = d.remotes, remoteset = d.remoteset, owners = d.owners } end
+    end)
+  end
   if S.attrs_check then
     local root, gitdir = S.root, S.gitdir
     step({ "config", "--path", "--get", "core.attributesFile" }, function(r)
@@ -1599,78 +2033,27 @@ function M.refresh()
       S.attrs_check = nil
     end)
   end
-  -- one diff per section, not one process per open file: zR on 200 files was 200 spawns every refresh.
-  -- a diff that didn't change keeps its old object, and with it the rows render built for it
-  local function keep(k, new)
-    local old = S.diffs[k]
-    return old and (old == new or same_diff(old, new)) and old or new
-  end
-  local batch, attr_cache = { unstaged = {}, staged = {} }, {}
-  for k, f in pairs(S.open) do
-    local native = f.section == "untracked" and untracked_diff(f, attr_cache, S.diffs[k])
-    if f.mode == "U" then
-      diffs[k] = { conflicts = parse_conflicts(S.root .. "/" .. f.path) }
-    elseif native then
-      diffs[k] = keep(k, native)
-    elseif batch[f.section] and batchable(f) then
-      table.insert(batch[f.section], { k, f })
-    else
-      step(diff_args(f), function(r)
-        local old = S.diffs[k]
-        if old and RAW[old] == r.stdout then
-          diffs[k] = old
-        else
-          local parsed = keep(k, parse_diff(r.stdout))
-          RAW[parsed] = r.stdout
-          diffs[k] = parsed
-        end
-      end)
-    end
-  end
-  for sec, fs in pairs(batch) do
-    if #fs > 0 then
-      local whole = whole_section(sec, #fs)
-      local args = cat({ "-c", "core.quotePath=false", "diff", "--src-prefix=a/", "--dst-prefix=b/" },
-        sec == "staged" and { "--cached" } or {}, whole and { "--no-renames" } or { "--" })
-      if not whole then for _, e in ipairs(fs) do vim.list_extend(args, { e[2].path, e[2].orig }) end end
-      local keys = {}
-      for i, e in ipairs(fs) do keys[i] = e[1] end
-      local sig = table.concat(keys, "\0")
-      step(args, function(r)
-        local prev = S.raw_diff[sec]
-        if prev and prev.raw == r.stdout and prev.sig == sig then
-          local fresh = true
-          for _, e in ipairs(fs) do
-            local old = S.diffs[e[1]]
-            if not (old and RAW[old]) then fresh = false break end
-          end
-          if fresh then
-            for _, e in ipairs(fs) do diffs[e[1]] = S.diffs[e[1]] end
-            return
-          end
-        end
-        S.raw_diff[sec] = { raw = r.stdout, sig = sig }
-        local by = split_diff_raw(r.stdout)
-        for _, e in ipairs(fs) do
-          local raw = by[diff_header(e[2])] or ""
-          local old = S.diffs[e[1]]
-          if old and RAW[old] == raw then
-            diffs[e[1]] = old
-          else
-            local parsed = keep(e[1], parse_diff(raw))
-            RAW[parsed] = raw
-            diffs[e[1]] = parsed
-          end
-        end
-      end)
-    end
-  end
+  -- one diff per section, not one process per open file; unchanged inputs reuse the parsed object
+  local idx_st = stat_tuple(vim.uv.fs_lstat(S.gitdir .. "/index"))
+  local hoid = head_oid_fast()
+  queue_open_diffs(steps, diffs, idx_st, hoid)
   git_batch(vim.tbl_map(function(s) return s[1] end, steps), function(res)
     -- a newer refresh is on its way: drop this one, unless nothing is shown yet (first open: the
     -- refresh after a quick fetch, or any other, would make the first paint wait for its batch)
     if root ~= S.root or (seq ~= S.seq and S.data) then return end
     for i, s in ipairs(steps) do s[2](res[i]) end
-    if res[1].code == 0 then settle(d.st) end
+    if res[1].code == 0 then
+      if rc and (d.st.oid ~= rc.head_oid or d.st.head ~= rc.head or d.st.upstream ~= rc.upstream or d.st.ab ~= rc.ab) then
+        S.ref_cache = nil
+        return M.refresh()
+      end
+      settle(d.st)
+      if not rc and rstamp then
+        S.ref_cache = { stamp = rstamp, head_oid = d.st.oid, head = d.st.head, upstream = d.st.upstream, ab = d.st.ab,
+          recent = d.recent, unpulled = d.unpulled, unpushed = d.unpushed, up_subject = d.up_subject,
+          push = d.push, push_subject = d.push_subject, oids = d.oids }
+      end
+    end
     d.radar = S.data and S.data.radar -- shown until the new check answers: no flicker
     S.data, S.diffs = d, diffs
     render()
@@ -1782,7 +2165,7 @@ local function unstage(ctx)
   act(cat({ "restore", "--staged", "--" }, ps))
 end
 
--- nothing is lost: tracked changes go to a backup stash first, untracked files move to .git/petal-trash/
+-- tracked changes get a best-effort backup stash; untracked files move to petal-trash/ in the git dir
 local function discard(ctx)
   local it = ctx.item
   if not it or it.commit then return end
@@ -1830,27 +2213,50 @@ end
 -- multi-file patch -> { path, orig, mode, header, hunks, add, del, binary }
 local function parse_files(out)
   local files, cur, h = {}, nil, nil
-  scan_lines(out, function(l)
-    local b = l:byte(1)
-    local a, bb
-    if b == 100 then a, bb = l:match("^diff %-%-git a/(.-) b/(.+)$") end
-    if a then
-      cur, h = { path = bb, orig = a ~= bb and a or nil, mode = "M", header = { l }, hunks = {}, add = 0, del = 0 }, nil
-      files[#files + 1] = cur
-    elseif cur and b == 64 and l:byte(2) == 64 then
-      h = { header = l, lines = {}, new = tonumber(l:match("%+(%d+)")) or 1 }
-      cur.hunks[#cur.hunks + 1] = h
-    elseif h then
-      h.lines[#h.lines + 1] = l
+  local fn, hn, hd, hun = 0, 0, 0, 0
+  out = out or ""
+  local first, last = 1, #out
+  while out:byte(first) == 10 do first = first + 1 end
+  while last >= first and out:byte(last) == 10 do last = last - 1 end
+  local i = first
+  while i <= last do
+    local j = out:find("\n", i, true)
+    local e = j and j - 1 or last
+    local b = out:byte(i)
+    if h and b ~= 100 and b ~= 64 then
+      hn = hn + 1
+      h.lines[hn] = out:sub(i, e)
       if b == 43 then cur.add = cur.add + 1 elseif b == 45 then cur.del = cur.del + 1 end
-    elseif cur then
-      cur.header[#cur.header + 1] = l
-      if b == 110 and l:match("^new file") then cur.mode = "A"
-      elseif b == 100 and l:match("^deleted file") then cur.mode = "D"
-      elseif b == 114 and l:match("^rename from") then cur.mode = "R"
-      elseif b == 66 and l:match("^Binary files") then cur.binary = true end
+    else
+      local l = out:sub(i, e)
+      local a, bb
+      if b == 100 and out:byte(i + 1) == 105 and out:sub(i, i + 10) == "diff --git " then
+        a, bb = l:match("^diff %-%-git a/(.-) b/(.+)$")
+      end
+      if a then
+        cur, h = { path = bb, orig = a ~= bb and a or nil, mode = "M", header = { l }, hunks = {}, add = 0, del = 0 }, nil
+        fn, hun, hd = fn + 1, 0, 1
+        files[fn] = cur
+      elseif cur and b == 64 and out:byte(i + 1) == 64 then
+        h = { header = l, lines = {}, new = parse_hunk_new(out, i, e) }
+        hun, hn = hun + 1, 0
+        cur.hunks[hun] = h
+      elseif h then
+        hn = hn + 1
+        h.lines[hn] = l
+        if b == 43 then cur.add = cur.add + 1 elseif b == 45 then cur.del = cur.del + 1 end
+      elseif cur then
+        hd = hd + 1
+        cur.header[hd] = l
+        if b == 110 and l:sub(1, 8) == "new file" then cur.mode = "A"
+        elseif b == 100 and l:sub(1, 12) == "deleted file" then cur.mode = "D"
+        elseif b == 114 and l:sub(1, 11) == "rename from" then cur.mode = "R"
+        elseif b == 66 and l:sub(1, 12) == "Binary files" then cur.binary = true end
+      end
     end
-  end)
+    if not j or j > last then break end
+    i = j + 1
+  end
   return files
 end
 
@@ -2350,8 +2756,18 @@ local function goto_item()
 end
 
 local function load(f, k)
+  local idx_st = stat_tuple(vim.uv.fs_lstat(S.gitdir .. "/index"))
+  local hoid = head_oid_fast()
+  local cached, fst = diff_cached(k, f, idx_st, hoid)
+  if cached then
+    S.diffs[k] = cached
+    return render()
+  end
   if f.mode == "U" then
-    S.diffs[k] = { conflicts = parse_conflicts(S.root .. "/" .. f.path) }
+    fst = fst or stat_tuple(vim.uv.fs_lstat(S.root .. "/" .. f.path))
+    local d = { conflicts = parse_conflicts(S.root .. "/" .. f.path) }
+    CONFLICT_STAMP[d] = fst
+    S.diffs[k] = d
     return render()
   end
   local native = f.section == "untracked" and untracked_diff(f)
@@ -2360,7 +2776,10 @@ local function load(f, k)
     return render()
   end
   git(diff_args(f), nil, function(r)
-    S.diffs[k] = parse_diff(r.stdout)
+    local parsed = parse_diff(r.stdout)
+    RAW[parsed] = r.stdout
+    stamp_diff(parsed, f, idx_st, hoid, fst)
+    S.diffs[k] = parsed
     render()
   end)
 end
@@ -2402,7 +2821,21 @@ local function fold_all(open)
     for _, sec in ipairs({ "untracked", "unstaged", "staged", "unpulled", "unpushed", "stashes", "recent" }) do S.fold[sec] = true end
     return render()
   end
-  M.refresh() -- one parallel batch fetches every diff
+  local steps, diffs = {}, {}
+  local idx_st = stat_tuple(vim.uv.fs_lstat(S.gitdir .. "/index"))
+  local hoid = head_oid_fast()
+  queue_open_diffs(steps, diffs, idx_st, hoid)
+  if #steps == 0 then
+    S.diffs = diffs
+    return render()
+  end
+  local seq, root = S.seq, S.root
+  git_batch(vim.tbl_map(function(x) return x[1] end, steps), function(res)
+    if root ~= S.root or seq ~= S.seq then return end
+    for i, x in ipairs(steps) do x[2](res[i]) end
+    S.diffs = diffs
+    render()
+  end)
 end
 
 ---------------------------------------------------------------- merge mode
@@ -2414,14 +2847,18 @@ end
 local mns = vim.api.nvim_create_namespace("petal_merge")
 
 local function blocks(buf)
+  local tick = vim.api.nvim_buf_get_changedtick(buf)
+  local cached = BLOCKS[buf]
+  if cached and cached.tick == tick then return cached.list end
   local out, cur = {}, nil
   for i, l in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
     local b = l:byte(1)
-    if b == 60 and l:match("^<<<<<<<") then cur = { s = i }
-    elseif cur and b == 124 and l:match("^|||||||") then cur.b = i
-    elseif cur and b == 61 and l:match("^=======$") then cur.m = i
-    elseif cur and b == 62 and l:match("^>>>>>>>") and cur.m then cur.e = i; out[#out + 1], cur = cur, nil end
+    if b == 60 and l:sub(1, 7) == "<<<<<<<" then cur = { s = i }
+    elseif cur and b == 124 and l:sub(1, 7) == "|||||||" then cur.b = i
+    elseif cur and b == 61 and l == "=======" then cur.m = i
+    elseif cur and b == 62 and l:sub(1, 7) == ">>>>>>>" and cur.m then cur.e = i; out[#out + 1], cur = cur, nil end
   end
+  BLOCKS[buf] = { tick = tick, list = out }
   return out
 end
 
@@ -2485,9 +2922,17 @@ local function merge_sides(cb)
     end
   end
   if named then
-    git({ "for-each-ref", "--points-at=" .. named, "--format=%(if)%(symref)%(then)%(else)%(refname:short)%(end)", "refs/heads", "refs/remotes" }, nil, got("refs"))
+    git_batch({
+      { "for-each-ref", "--points-at=" .. named, "--format=%(if)%(symref)%(then)%(else)%(refname:short)%(end)", "refs/heads", "refs/remotes" },
+      { "show", "-s", "--format=%h %ar", "HEAD", rev },
+    }, function(rs)
+      res.refs = rs[1].code == 0 and lines(rs[1].stdout) or {}
+      res.info = rs[2].code == 0 and lines(rs[2].stdout) or {}
+      finish()
+    end)
+  else
+    git({ "show", "-s", "--format=%h %ar", "HEAD", rev }, nil, got("info"))
   end
-  git({ "show", "-s", "--format=%h %ar", "HEAD", rev }, nil, got("info"))
 end
 
 local function merge_mode()
@@ -2540,16 +2985,11 @@ local function merge_mode()
       if loading then return end
       if stages[2] and stages[3] then return build() end
       loading, wanted = true, true
-      local left = 2
-      for _, stage in ipairs({ 2, 3 }) do
-        git({ "show", ":" .. stage .. ":" .. rel }, nil, function(r)
-          stages[stage], left = r, left - 1
-          if left == 0 then
-            loading = false
-            if wanted then build() end
-          end
-        end)
-      end
+      git_batch({ { "show", ":2:" .. rel }, { "show", ":3:" .. rel } }, function(rs)
+        stages[2], stages[3] = rs[1], rs[2]
+        loading = false
+        if wanted then build() end
+      end)
     end
     local function close_sides()
       for _, w in ipairs(swins) do if vim.api.nvim_win_is_valid(w) then vim.api.nvim_win_close(w, true) end end
@@ -2622,6 +3062,8 @@ local function merge_mode()
       end, { buffer = mbuf, expr = true })
     end
     local function on_marker()
+      local b = vim.api.nvim_get_current_line():byte(1)
+      if not (b == 60 or b == 124 or b == 61 or b == 62) then return false end
       local cur = vim.fn.line(".")
       for _, c in ipairs(blocks(mbuf)) do
         if cur == c.s or cur == c.b or cur == c.m or cur == c.e then return true end
@@ -2673,9 +3115,9 @@ function M.command(cmd)
   input("git ", nil, go)
 end
 
--- d: plain vimdiff of the file under the cursor vs HEAD, no plugins
+-- d: vimdiff of the file under the cursor vs HEAD
 -- ponytail: untracked files have no HEAD to diff, so they warn
-local vimdiff_open
+local vimdiff_open, close_ribbons
 local function vimdiff()
   local it = (S.rows[S.buf] or {})[vim.fn.line(".")]
   if not (it and it.file) then return notify("diff: no file under cursor", vim.log.levels.WARN) end
@@ -2700,6 +3142,7 @@ local function diff_close(save)
       vim.api.nvim_buf_call(b, function() vim.cmd(save and "silent write" or "silent edit!") end)
     end
   end
+  if close_ribbons then close_ribbons(); close_ribbons = nil end
   vim.cmd("diffoff!")
   for _, w in ipairs(vim.api.nvim_list_wins()) do
     local b = vim.api.nvim_win_get_buf(w)
@@ -2710,6 +3153,45 @@ local function diff_close(save)
     if vim.b[b].git_head_scratch then vim.api.nvim_buf_delete(b, { force = true }) else vim.b[b].git_work_diff = nil end
   end
   return #bufs > 0
+end
+
+local function ribbon_patch(raw, hunk)
+  local old = vim.api.nvim_buf_get_lines(hunk.before.buf, hunk.before.start, hunk.before.start + hunk.before.count, true)
+  local new = vim.api.nvim_buf_get_lines(hunk.after.buf, hunk.after.start, hunk.after.start + hunk.after.count, true)
+  local dos = vim.bo[hunk.after.buf].fileformat == "dos"
+  local header, part, removed, added, staged, seen_hunk = {}, nil, {}, {}, nil, false
+  local function finish()
+    if part and vim.deep_equal(old, removed) and vim.deep_equal(new, added) then
+      staged = table.concat(vim.list_extend(vim.list_extend({}, header), part), "\n") .. "\n"
+    end
+  end
+  for _, line in ipairs(lines(raw)) do
+    local o, oc, n, count = line:match("^@@ %-(%d+),?(%d*) %+(%d+),?(%d*) @@")
+    if n then
+      finish()
+      seen_hunk, count = true, tonumber(count) or 1
+      local start = tonumber(n) - (count > 0 and 1 or 0)
+      part = nil
+      if start == hunk.after.start and count == hunk.after.count then
+        -- A patch by itself has none of the line shifts from earlier unstaged hunks.
+        local new_line = tonumber(o) - ((tonumber(oc) or 1) > 0 and 1 or 0) + (count > 0 and 1 or 0)
+        part = { ("@@ -%s%s +%d,%d @@"):format(o, oc == "" and "" or "," .. oc, new_line, count) }
+      end
+      removed, added = {}, {}
+    elseif part then
+      local prefix = line:sub(1, 1)
+      local content = dos and line:sub(2):gsub("\r$", "") or line:sub(2)
+      if prefix == "-" then removed[#removed + 1] = content end
+      if prefix == "+" then added[#added + 1] = content end
+      part[#part + 1] = line
+    elseif not seen_hunk and (line:match("^diff %-%-git ") or line:match("^%-%-%- ") or line:match("^%+%+%+ ")) then
+      header[#header + 1] = line
+    end
+  end
+  finish()
+  if #header == 3 and not vim.tbl_contains(header, "--- /dev/null") and not vim.tbl_contains(header, "+++ /dev/null") then
+    return staged
+  end
 end
 
 function vimdiff_open(root, rel, head)
@@ -2726,8 +3208,8 @@ function vimdiff_open(root, rel, head)
   local work_win, work_buf = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
   local ft = vim.bo.filetype
   vim.cmd("diffthis")
-  vim.api.nvim_set_option_value("winbar", "%#Comment# working %*", { win = work_win })
-  vim.cmd("vnew")
+  vim.api.nvim_set_option_value("winbar", "%#Comment# local %*", { win = work_win })
+  vim.cmd("leftabove vnew")
   local head_win, head_buf = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
   vim.api.nvim_buf_set_lines(0, 0, -1, false, head)
   pcall(vim.api.nvim_buf_set_name, 0, "HEAD:" .. rel)
@@ -2740,11 +3222,51 @@ function vimdiff_open(root, rel, head)
   vim.bo.modifiable = false
   vim.b.git_head_scratch = true
   vim.cmd("diffthis")
-  vim.api.nvim_set_option_value("winbar", "%#Comment# head %*", { win = head_win })
+  vim.api.nvim_set_option_value("winbar", "%#Comment# HEAD %*", { win = head_win })
   local function close(save) return function() diff_close(save); M.open() end end
   for _, b in ipairs({ work_buf, head_buf }) do
     vim.keymap.set("n", "ZZ", close(true), { buffer = b, nowait = true })
     vim.keymap.set("n", "ZQ", close(false), { buffer = b, nowait = true })
+  end
+  if C.diff_ribbons then
+    local ok, ribbons = pcall(require, "diff_ribbons")
+    if ok then
+      local actions
+      local st = vim.uv.fs_lstat(abs)
+      if ribbons.copy_hunk and vim.bo[work_buf].buftype == "" and st and st.type == "file" then
+        local warn = vim.log.levels.WARN
+        local staging = false
+        actions = {
+          revert = function(hunk)
+            local copied, err = ribbons.copy_hunk(hunk, work_buf, true)
+            if not copied then return notify(err, warn) end
+            notify("Hunk reverted in buffer; write to save")
+          end,
+          apply = function(hunk)
+            if staging or S.root ~= root then return end
+            if vim.bo[work_buf].modified then return notify("Save the local buffer before staging a hunk", warn) end
+            local tick = vim.api.nvim_buf_get_changedtick(work_buf)
+            staging = true
+            git({ "--literal-pathspecs", "diff", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv",
+              "--src-prefix=a/", "--dst-prefix=b/", "--unified=0", "--inter-hunk-context=0", "--", rel },
+              { text = false }, function(r)
+              staging = false
+              if S.root ~= root or not vim.api.nvim_win_is_valid(head_win) or not vim.api.nvim_win_is_valid(work_win)
+                or vim.api.nvim_win_get_buf(work_win) ~= work_buf or vim.api.nvim_buf_get_changedtick(work_buf) ~= tick then return end
+              local p = r.code == 0 and ribbon_patch(r.stdout or "", hunk)
+              if not p then return notify("No matching unstaged hunk; use the status view to stage changes", warn) end
+              staging = true
+              git({ "apply", "--cached", "--unidiff-zero", "--whitespace=nowarn", "-" }, { stdin = p }, function(result)
+                staging = false
+                if result.code ~= 0 then return notify("Could not stage hunk: " .. vim.trim(result.stderr or ""), warn) end
+                notify("Hunk staged")
+              end)
+            end)
+          end,
+        }
+      end
+      close_ribbons = ribbons.attach(head_win, work_win, { actions = actions })
+    end
   end
 end
 
@@ -3055,10 +3577,43 @@ local function branches(kind)
     for _, o in ipairs(orig) do if not gone[o.id] and o.upstream then used[o.upstream] = true end end
     for _, op in ipairs(plan) do if op.op == "delete" then op.shared = used[op.src.upstream] end end
     -- every question up front in one dialog, then local work in one go and one push per remote
-    job("branches", "", function(_, raw) -- no temp file: os.remove("") is a no-op
+    job("branches", "", function(_, raw, wait) -- no temp file: os.remove("") is a no-op
       local text, dels, remote, defaults = {}, {}, {}, {}
-      for _, op in ipairs(plan) do
-        if op.to and raw({ "check-ref-format", "--branch", op.to }).code ~= 0 then
+      local cmds, probe = {}, { check = {}, merge = {}, default = {} }
+      for i, op in ipairs(plan) do
+        local o = op.src
+        if op.to then
+          cmds[#cmds + 1] = { "check-ref-format", "--branch", op.to }
+          probe.check[i] = #cmds
+        end
+        if op.op == "delete" then
+          if o.upstream then
+            cmds[#cmds + 1] = { "merge-base", "--is-ancestor", o.sha, o.upstream }
+            probe.merge[i] = #cmds
+          end
+          local rm = o.up_remote
+          if o.upstream and rm ~= "." and not op.shared and not probe.default[rm] then
+            cmds[#cmds + 1] = { "symbolic-ref", "-q", "--short", "refs/remotes/" .. rm .. "/HEAD" }
+            probe.default[rm] = #cmds
+          end
+        end
+      end
+      local res = #cmds > 0 and wait(function(done) git_batch(cmds, done) end) or {}
+      local fallback, fcmds = {}, {}
+      for i, op in ipairs(plan) do
+        if op.op == "delete" then
+          local o = op.src
+          local m = probe.merge[i] and res[probe.merge[i]] or nil
+          o.gone = m and m.code == 128
+          if not m or o.gone then
+            fcmds[#fcmds + 1] = { "merge-base", "--is-ancestor", o.sha, "HEAD" }
+            fallback[i] = #fcmds
+          end
+        end
+      end
+      local fres = #fcmds > 0 and wait(function(done) git_batch(fcmds, done) end) or {}
+      for i, op in ipairs(plan) do
+        if op.to and res[probe.check[i]].code ~= 0 then
           return notify("branches: not a valid branch name: " .. op.to, vim.log.levels.WARN)
         end
         local line, o = plan_line(op), op.src
@@ -3067,14 +3622,12 @@ local function branches(kind)
           -- git branch -d's rule: merged into the upstream if it has one, else into HEAD.
           -- no %(upstream:track) in the list for [gone]: it counts ahead/behind per branch, far slower
           -- than this. A gone upstream is a bad ref: exit 128 (not merged is 1)
-          local m = o.upstream and raw({ "merge-base", "--is-ancestor", o.sha, o.upstream })
-          o.gone = m and m.code == 128
-          if not m or o.gone then m = raw({ "merge-base", "--is-ancestor", o.sha, "HEAD" }) end
-          if m.code ~= 0 then line = line .. "  (not merged: its commits will be lost)" end
+          local m = fallback[i] and fres[fallback[i]] or (probe.merge[i] and res[probe.merge[i]] or nil)
+          if m and m.code ~= 0 then line = line .. "  (not merged: its commits will be lost)" end
           -- its upstream too: never the remote's default or a base branch, nor one still tracked
           local rm = o.up_remote
           if o.upstream and rm ~= "." and not o.gone and not op.shared then
-            defaults[rm] = defaults[rm] or vim.trim(raw({ "symbolic-ref", "-q", "--short", "refs/remotes/" .. rm .. "/HEAD" }).stdout or "")
+            defaults[rm] = defaults[rm] or vim.trim((res[probe.default[rm]] or {}).stdout or "")
             if o.upstream ~= defaults[rm] and not vim.tbl_contains(C.base_branches, o.upstream) then
               remote[rm] = remote[rm] or {}
               table.insert(remote[rm], (o.up_ref:gsub("^refs/heads/", "")))
@@ -3731,6 +4284,12 @@ local function watch(dir)
   if ok then S.watch[dir] = h else h:close() end -- ENOSPC (inotify limit) or a dir gone already
 end
 
+local function parent_dir(path)
+  for i = #path - 1, 1, -1 do
+    if path:byte(i) == 47 then return path:sub(1, i - 1) end
+  end
+end
+
 function watch_sync()
   if not C.watch or C.simple or not S.root then return unwatch_all() end
   local root, gitdir = S.root, S.gitdir
@@ -3760,7 +4319,7 @@ function watch_sync()
           local abs = root .. "/" .. dir
           if want[abs] then break end
           want[abs], n = true, n + 1
-          dir = dir:match("^(.*)/[^/]*$")
+          dir = parent_dir(dir)
         end
       end
     end
@@ -3808,6 +4367,7 @@ function M.open()
   local same = root == S.root
   if not same then
     S.open, S.diffs, S.data, S.fetch.at, S.base, S.radar_cache, S.stash_cache, S.raw_diff = {}, {}, nil, -math.huge, nil, {}, nil, {}
+    S.remote_cache, S.ref_cache, S.commit_render = nil, nil, nil
     unwatch_all()
   end
   S.root, S.gitdir = root, gitdir
@@ -3864,6 +4424,7 @@ function M.open()
       if w ~= width then width = w; render() end
     end })
   end
+  if not S.data then render() end
   local cur = vim.api.nvim_get_current_buf()
   if cur ~= S.buf then
     S.prev = cur
@@ -3877,7 +4438,7 @@ function M.open()
   if not C.simple then fetch_bg() end
 end
 
--- runs C.commit_suggest on the staged diff as soon as the commit buffer opens; the result shows as
+-- runs C.commit_suggest on the diff being committed, if nonempty; the result shows as
 -- ghost text while the message is empty, and the returned accept() writes it above the # comments
 -- (if still running, it is written when it arrives)
 local function suggest(buf, diff)
@@ -3993,7 +4554,7 @@ M._t = {
     return t
   end,
   bindings = bindings, parse_status = parse_status, parse_diff = parse_diff, split_diff = split_diff, parse_merge_tree = parse_merge_tree, git_batch = git_batch, paint = paint, ns = ns, untracked_diff = untracked_diff, hunk_owner = hunk_owner, parse_conflicts = parse_conflicts,
-  parse_files = parse_files, split_diff_raw = split_diff_raw, patch = patch, branch_plan = branch_plan, branches = branches, remote_unsafe = remote_unsafe, kind_of = kind_of, ci_summary = ci_summary, failure = failure, cut = cut, refchunks = refchunks, show = show, S = S,
+  parse_files = parse_files, split_diff_raw = split_diff_raw, patch = patch, branch_plan = branch_plan, branches = branches, remote_unsafe = remote_unsafe, kind_of = kind_of, ci_summary = ci_summary, failure = failure, cut = cut, refchunks = refchunks, show = show, S = S, DECOR = DECOR,
 }
 
 return M

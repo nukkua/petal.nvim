@@ -3,6 +3,7 @@ vim.opt.rtp:prepend(vim.fn.getcwd())
 local petal = require("petal")
 local t = petal._t
 
+
 local fails, n = 0, 0
 local function test(name, fn)
   n = n + 1
@@ -112,6 +113,12 @@ test("parse_conflicts", function()
   })
   h = assert(io.open(dir .. "/plain-crlf.txt", "wb")); h:write("a\r\nb\r\n"); h:close()
   eq(t.parse_conflicts(dir .. "/plain-crlf.txt"), {})
+  h = assert(io.open(dir .. "/conf-midline.txt", "wb"))
+  h:write("one\ntwo x <<<<<<< not a marker\nthree\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> other\n")
+  h:close()
+  eq(t.parse_conflicts(dir .. "/conf-midline.txt"), {
+    { line = 4, ours = { "ours" }, base = {}, theirs = { "theirs" } },
+  })
 end)
 
 test("parse_files", function()
@@ -403,6 +410,40 @@ test("paint: incremental repaints end with the same lines and highlights as a fr
   vim.api.nvim_buf_delete(buf, { force = true })
 end)
 
+test("paint: large buffers switch to the decoration provider and back", function()
+  local buf = vim.api.nvim_create_buf(false, true)
+  local function frame(n, extra)
+    local L, H = {}, {}
+    for i = 1, n do
+      L[i] = "+line " .. i .. (extra or "")
+      H[i] = { i - 1, 0, #L[i], "GitDiffAdd" }
+    end
+    return L, H
+  end
+  local L, H = frame(1200)
+  t.paint(buf, L, H)
+  eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), L)
+  eq(t.DECOR[buf], H, "large paint did not use the decoration provider")
+  eq(#vim.api.nvim_buf_get_extmarks(buf, t.ns, 0, -1, {}), 0, "large paint wrote permanent extmarks")
+  local L2 = vim.list_slice(L, 1, #L)
+  L2[600] = "-changed"
+  H[600] = { 599, 0, #L2[600], "GitDiffDelete" }
+  t.paint(buf, L2, H)
+  eq(vim.api.nvim_buf_get_lines(buf, 599, 600, false)[1], "-changed")
+  eq(t.DECOR[buf], H, "large repaint lost its decoration state")
+  local SL, SH = frame(3)
+  t.paint(buf, SL, SH)
+  eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), SL)
+  eq(t.DECOR[buf], nil, "small paint kept decoration state")
+  local marks = vim.api.nvim_buf_get_extmarks(buf, t.ns, 0, -1, { details = true })
+  eq(#marks, 3, "small paint did not restore real extmarks")
+  eq(marks[1][4].hl_group, "GitDiffAdd")
+  t.paint(buf, L, H)
+  eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), L)
+  eq(t.DECOR[buf], H, "switching large again did not restore decoration state")
+  vim.api.nvim_buf_delete(buf, { force = true })
+end)
+
 test("git_batch: one process, same results as one spawn per command", function()
   local gdir = vim.fn.tempname()
   vim.fn.mkdir(gdir, "p")
@@ -563,6 +604,7 @@ test("move_hunk: hunk moves to a later commit, end result unchanged", function()
   local cwd = vim.fn.getcwd()
   vim.cmd.cd(mdir)
   petal.open()
+  eq(vim.api.nvim_buf_get_lines(0, 0, -1, false), { "Loading…" }, "new repo: placeholder until the first refresh answers")
   vim.wait(5000, function() return vim.fn.search("Recent", "nw") > 0 end, 10)
   vim.fn.search("^\\* \\x\\+ .*add cache")
   vim.api.nvim_feedkeys(vim.keycode("<cr>"), "x", false)
@@ -661,6 +703,169 @@ test("refresh: an unchanged diff keeps its object and rows; a file that left its
   vim.fn.delete(rdir, "rf")
 end)
 
+test("refresh: ref and remote caches skip git log/remote while unchanged", function()
+  local rdir, g = repo()
+  vim.fn.writefile({ "x" }, rdir .. "/x.txt")
+  g({ "add", "." }); g({ "commit", "-qm", "base" })
+  local cwd = vim.fn.getcwd()
+  local real, calls = vim.system, {}
+  local function count(needle)
+    local n = 0
+    for _, c in ipairs(calls) do
+      local at = 1
+      while true do
+        local x = c:find(needle, at, true)
+        if not x then break end
+        n, at = n + 1, x + 1
+      end
+    end
+    return n
+  end
+  local ok, err = pcall(function()
+    vim.cmd.cd(rdir)
+    petal.open()
+    assert(vim.wait(3000, function() return t.S.data end, 10), "status never rendered")
+    settled()
+    assert(t.S.ref_cache, "ref cache was never written")
+    vim.system = function(cmd, ...)
+      calls[#calls + 1] = table.concat(cmd, " "):gsub("'", "")
+      return real(cmd, ...)
+    end
+    petal.refresh()
+    settled()
+    eq(count("git log --graph"), 0, "unchanged refresh reran log --graph")
+    eq(count("git remote -v"), 0, "unchanged refresh reran remote -v")
+    vim.fn.writefile({ "x", "edit" }, rdir .. "/x.txt")
+    petal.refresh()
+    settled()
+    eq(count("git log --graph"), 0, "a worktree edit reran log --graph")
+    eq(count("git remote -v"), 0, "a worktree edit reran remote -v")
+    g({ "commit", "-qam", "second" })
+    calls = {}
+    petal.refresh()
+    settled()
+    assert(count("git log --graph") > 0, "a commit did not invalidate the ref cache")
+    calls = {}
+    petal.refresh()
+    settled()
+    eq(count("git log --graph"), 0, "post-commit refresh did not reuse the ref cache")
+    g({ "remote", "add", "origin", "git@example.com:o/r.git" })
+    calls = {}
+    petal.refresh()
+    settled()
+    assert(count("git remote -v") > 0, "a remote change did not invalidate the remote cache")
+  end)
+  vim.system = real
+  vim.cmd.cd(cwd)
+  vim.fn.delete(rdir, "rf")
+  assert(ok, err)
+end)
+
+test("fold: za and zM->zR reuse cached diffs until a file changes", function()
+  local rdir, g = repo()
+  vim.fn.writefile({ "one", "two" }, rdir .. "/x.txt")
+  g({ "add", "." }); g({ "commit", "-qm", "base" })
+  vim.fn.writefile({ "one", "two", "three" }, rdir .. "/x.txt")
+  local cwd = vim.fn.getcwd()
+  local real, calls = vim.system, {}
+  local function diffs()
+    local n = 0
+    for _, c in ipairs(calls) do
+      if c:find("git diff", 1, true) or c:find("core.quotePath=false diff", 1, true) then n = n + 1 end
+    end
+    return n
+  end
+  local ok, err = pcall(function()
+    vim.cmd.cd(rdir)
+    petal.open()
+    assert(vim.wait(3000, function() return t.S.data and #t.S.data.st.unstaged == 1 end, 10), "status never rendered")
+    settled()
+    vim.system = function(cmd, ...)
+      calls[#calls + 1] = table.concat(cmd, " "):gsub("'", "")
+      return real(cmd, ...)
+    end
+    vim.fn.search("x.txt")
+    vim.api.nvim_feedkeys("za", "x", false)
+    assert(vim.wait(3000, function() return t.S.diffs["unstaged:x.txt"] end, 10), "za never loaded the diff")
+    eq(diffs(), 1, "first za did not spawn exactly one diff")
+    vim.api.nvim_feedkeys("za", "x", false) -- close
+    vim.api.nvim_feedkeys("za", "x", false) -- reopen from the stat cache
+    eq(diffs(), 1, "cached za respawned the diff")
+    vim.fn.maparg("zM", "n", false, true).callback()
+    vim.fn.maparg("zR", "n", false, true).callback()
+    eq(diffs(), 1, "zM -> zR respawned an unchanged diff")
+    vim.fn.writefile({ "one", "two", "three", "four" }, rdir .. "/x.txt")
+    vim.fn.maparg("zR", "n", false, true).callback()
+    assert(vim.wait(3000, function()
+      local d = t.S.diffs["unstaged:x.txt"]
+      return d and vim.tbl_contains(d.hunks[1].lines, "+four")
+    end, 10), "edited file was not diffed again")
+    eq(diffs(), 2, "edited file did not respawn exactly one diff")
+  end)
+  vim.system = real
+  vim.cmd.cd(cwd)
+  vim.fn.delete(rdir, "rf")
+  assert(ok, err)
+end)
+
+test("fold: packed-refs staged diff cache invalidates when the packed HEAD commit moves", function()
+  local rdir, g = repo()
+  vim.fn.writefile({ "one", "two" }, rdir .. "/x.txt")
+  g({ "add", "." }); g({ "commit", "-qm", "base" })
+  g({ "pack-refs", "--all" })
+  assert(vim.uv.fs_stat(rdir .. "/.git/refs/heads/main") == nil, "main stayed a loose ref")
+  vim.fn.writefile({ "one", "two", "three" }, rdir .. "/x.txt")
+  g({ "add", "x.txt" })
+  local cwd = vim.fn.getcwd()
+  local real, calls = vim.system, {}
+  local function diffs()
+    local n = 0
+    for _, c in ipairs(calls) do
+      if c:find("git diff", 1, true) or c:find("core.quotePath=false diff", 1, true) then n = n + 1 end
+    end
+    return n
+  end
+  local ok, err = pcall(function()
+    vim.cmd.cd(rdir)
+    petal.open()
+    assert(vim.wait(3000, function() return t.S.data and #t.S.data.st.staged == 1 end, 10), "status never rendered")
+    settled()
+    vim.system = function(cmd, ...)
+      calls[#calls + 1] = table.concat(cmd, " "):gsub("'", "")
+      return real(cmd, ...)
+    end
+    vim.fn.search("x.txt")
+    vim.api.nvim_feedkeys("za", "x", false)
+    assert(vim.wait(3000, function() return t.S.diffs["staged:x.txt"] end, 10), "za never loaded the staged diff")
+    eq(diffs(), 1, "first za did not spawn exactly one diff")
+    vim.api.nvim_feedkeys("za", "x", false)
+    vim.api.nvim_feedkeys("za", "x", false)
+    eq(diffs(), 1, "unchanged packed-HEAD staged diff was not reused")
+    -- advance refs/heads/main inside packed-refs only: the index stat is untouched, so only a
+    -- correct packed-refs HEAD oid can invalidate the staged diff stamp
+    local tree = vim.trim(g({ "rev-parse", "HEAD^{tree}" }))
+    local parent = vim.trim(g({ "rev-parse", "HEAD" }))
+    local child = vim.trim(g({ "commit-tree", tree, "-p", parent, "-m", "other" }))
+    local pf = rdir .. "/.git/packed-refs"
+    local fd = assert(io.open(pf, "rb"))
+    local packed = fd:read("*a")
+    fd:close()
+    local needle = parent .. " refs/heads/main"
+    assert(packed:find(needle, 1, true), "packed main ref missing")
+    packed = packed:gsub(vim.pesc(needle), child .. " refs/heads/main")
+    fd = assert(io.open(pf, "wb"))
+    fd:write(packed)
+    fd:close()
+    vim.api.nvim_feedkeys("za", "x", false)
+    vim.api.nvim_feedkeys("za", "x", false)
+    assert(vim.wait(3000, function() return diffs() == 2 end, 10), "moved packed HEAD did not invalidate the staged diff")
+  end)
+  vim.system = real
+  vim.cmd.cd(cwd)
+  vim.fn.delete(rdir, "rf")
+  assert(ok, err)
+end)
+
 test("refresh: a mostly-open section diffs whole (--no-renames); unmerged lines glue onto nothing", function()
   local rdir, g = repo()
   for i = 1, 10 do
@@ -733,6 +938,31 @@ test("open: rev-parse is cached per cwd; a new repo between cwd and root wins", 
     petal.open()
     eq(vim.uv.fs_realpath(t.S.root), vim.uv.fs_realpath(rdir .. "/sub"), "inner repo not found")
     eq(spawned, 2, "new repo below cwd did not re-run rev-parse")
+  end)
+  vim.system = real
+  vim.cmd.cd(cwd)
+  vim.fn.delete(rdir, "rf")
+  assert(ok, err)
+end)
+
+test("open: a linked worktree reuses the shared commit-graph", function()
+  local rdir, g = repo()
+  g({ "commit", "--allow-empty", "-qm", "base" })
+  g({ "worktree", "add", "-qb", "linked", "linked" })
+  g({ "commit-graph", "write", "--reachable" })
+  local real, spawned = vim.system, 0
+  vim.system = function(cmd, ...)
+    if cmd[1] == "git" and cmd[2] == "commit-graph" then spawned = spawned + 1 end
+    return real(cmd, ...)
+  end
+  local cwd = vim.fn.getcwd()
+  local ok, err = pcall(function()
+    vim.cmd.cd(rdir .. "/linked")
+    petal.open()
+    eq(vim.uv.fs_realpath(t.S.commondir), vim.uv.fs_realpath(rdir .. "/.git"))
+    petal.open()
+    eq(spawned, 0, "opening a worktree rewrote its existing shared commit-graph")
+    assert(shown("base"), "linked worktree status never rendered")
   end)
   vim.system = real
   vim.cmd.cd(cwd)
@@ -1204,6 +1434,50 @@ test("merge_mode: c-keys resolve on a marker, stay Vim's elsewhere; ZZ stages", 
   vim.fn.delete(cdir, "rf")
 end)
 
+test("d ribbon stages one shifted CRLF insertion from the exact nested file", function()
+  local rdir, g = repo()
+  local f, cwd = rdir .. "/nested/ribbon.txt", vim.fn.getcwd()
+  vim.fn.mkdir(rdir .. "/nested")
+  g({ "config", "diff.noprefix", "true" })
+  g({ "config", "core.autocrlf", "false" })
+  vim.fn.writefile({ "first\r", "second\r", "third\r", "fourth\r" }, f)
+  vim.fn.writefile({ "first\r", "second\r", "third\r", "fourth\r" }, rdir .. "/ribbon.txt")
+  g({ "add", "." }); g({ "commit", "-qm", "base" })
+  local work = { "not staged\r", "first\r", "second\r", "third\r", "stage me\r", "fourth\r" }
+  vim.fn.writefile(work, f)
+  local old_ribbons, hunk, actions
+  old_ribbons = package.loaded.diff_ribbons
+  package.loaded.diff_ribbons = { copy_hunk = function() end, attach = function(before, after, opts)
+    actions = opts.actions
+    hunk = {
+      before = { buf = vim.api.nvim_win_get_buf(before), start = 3, count = 0 },
+      after = { buf = vim.api.nvim_win_get_buf(after), start = 4, count = 1 },
+    }
+  end }
+  vim.cmd.cd(rdir)
+  petal.open()
+  local pat = "modified.*nested/ribbon\\.txt"
+  assert(shown(pat))
+  vim.fn.cursor(vim.fn.search(pat, "nw"), 1)
+  vim.api.nvim_feedkeys("d", "x", false)
+  assert(vim.wait(3000, function() return actions ~= nil end, 10))
+  actions.apply(hunk)
+  local function index(path)
+    return vim.system({ "git", "show", ":" .. path }, { cwd = rdir }):wait().stdout
+  end
+  assert(vim.wait(3000, function()
+    return index("nested/ribbon.txt") == "first\r\nsecond\r\nthird\r\nstage me\r\nfourth\r\n"
+  end, 20))
+  eq(index("ribbon.txt"), "first\r\nsecond\r\nthird\r\nfourth\r\n")
+  eq(vim.fn.readfile(f, "b"), vim.list_extend(work, { "" }))
+  vim.cmd.DiffOff()
+  vim.cmd("normal q")
+  vim.api.nvim_buf_delete(hunk.after.buf, { force = true })
+  package.loaded.diff_ribbons = old_ribbons
+  vim.cmd.cd(cwd)
+  vim.fn.delete(rdir, "rf")
+end)
+
 test("d: ZZ from the HEAD pane writes the file and returns, ZQ drops the edit; then they are Vim's", function()
   local rdir, g = repo()
   local f = rdir .. "/v.txt"
@@ -1230,7 +1504,23 @@ test("d: ZZ from the HEAD pane writes the file and returns, ZQ drops the edit; t
   eq(vim.fn.bufnr("HEAD:v.txt"), -1, "HEAD scratch left behind")
   eq(zmap(fbuf, "ZZ"), "", "ZZ map stayed on the file buffer")
   -- ZQ (from the working pane) leaves the file on disk unchanged
+  local old_ribbons, attached, detached = package.loaded.diff_ribbons, nil, 0
+  package.loaded.diff_ribbons = {
+    attach = function(before, after)
+      attached = { before, after }
+      return function() detached = detached + 1 end
+    end,
+  }
+  local splitright = vim.o.splitright
+  vim.o.splitright = true
   open_diff("modified.*v\\.txt")
+  vim.o.splitright = splitright
+  eq(attached, { vim.fn.bufwinid(vim.fn.bufnr("HEAD:v.txt")), vim.fn.bufwinid(fbuf) })
+  eq({ vim.wo[attached[1]].diff, vim.wo[attached[2]].diff }, { true, true })
+  eq(vim.api.nvim_tabpage_list_wins(0), attached, "HEAD must stay on the left even with splitright")
+  eq(vim.tbl_map(function(w)
+    return vim.trim(vim.api.nvim_eval_statusline(vim.wo[w].winbar, { winid = w, use_winbar = true }).str)
+  end, attached), { "HEAD", "local" })
   vim.api.nvim_buf_set_lines(fbuf, 0, -1, false, { "dropped" })
   vim.api.nvim_set_current_win(vim.fn.bufwinid(fbuf))
   vim.api.nvim_feedkeys("ZQ", "x", false)
@@ -1238,9 +1528,15 @@ test("d: ZZ from the HEAD pane writes the file and returns, ZQ drops the edit; t
   eq(vim.api.nvim_buf_get_lines(fbuf, 0, -1, false), { "edited" }, "ZQ kept the edit in the buffer")
   eq(vim.fn.bufnr("HEAD:v.txt"), -1, "HEAD scratch left behind")
   eq(zmap(fbuf, "ZQ"), "", "ZQ map stayed on the file buffer")
+  eq(detached, 1, "ZQ did not close the ribbon gutter")
   -- :DiffOff clears the maps too
+  petal.setup({ diff_ribbons = false })
+  attached = nil
   open_diff("modified.*v\\.txt")
+  eq(attached, nil, "d opened a gutter despite diff_ribbons=false")
   vim.cmd("DiffOff")
+  petal.setup({ diff_ribbons = true })
+  package.loaded.diff_ribbons = old_ribbons
   eq(zmap(fbuf, "ZZ"), "", ":DiffOff left the ZZ map")
   -- deleted in the worktree: the working side is a nofile buffer, ZZ closes without writing or throwing
   vim.fn.delete(f)
@@ -1397,6 +1693,7 @@ test("absorb: multiple files blame in one batch and fold into their unpushed own
   a[3] = "a absorbed"; vim.fn.writefile(a, rdir .. "/a.txt")
   b[3] = "b absorbed"; vim.fn.writefile(b, rdir .. "/b.txt")
   g({ "add", "a.txt", "b.txt" })
+  local index = vim.trim(g({ "write-tree" }))
   local counts, real_system = { blame = 0 }, vim.system
   vim.system = function(cmd, ...)
     local s = table.concat(cmd, " ")
@@ -1413,12 +1710,18 @@ test("absorb: multiple files blame in one batch and fold into their unpushed own
   vim.wait(200)
   eq(#t.S.data.st.staged, 2)
   vim.fn.search("a.txt")
+  local last = t.S.history[1]
   vim.api.nvim_feedkeys("a", "x", false)
   assert(vim.wait(10000, function()
-    return g({ "--no-optional-locks", "status", "--porcelain" }) == "" and g({ "log", "-2", "--format=%s" }) == "change b\nchange a\n"
+    for _, entry in ipairs(t.S.history) do
+      if entry == last then break end
+      if entry.cmd == "git read-tree " .. index and entry.code == 0 then return true end
+    end
   end, 50), "absorb did not finish cleanly")
   vim.fn.confirm = real_confirm
   vim.system = real_system
+  eq(g({ "--no-optional-locks", "status", "--porcelain" }), "")
+  eq(g({ "log", "-2", "--format=%s" }), "change b\nchange a\n")
   eq(g({ "show", "HEAD:b.txt" }), "b1\nb2\nb absorbed\nb4\nb5\nb6\nb7\nb8\n")
   eq(g({ "show", "HEAD~1:a.txt" }), "a1\na2\na absorbed\na4\na5\na6\na7\na8\n")
   eq(counts.blame, 1, "two file blames were not in one git_batch process")
