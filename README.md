@@ -1,7 +1,9 @@
 # petal.nvim
 
-Magit-style Git status for Neovim, built on the Git CLI. Status refreshes and Git actions run
-asynchronously; initial repository discovery is synchronous. GitHub PR support uses `gh`.
+Magit-style Git status for Neovim, built on the Git CLI. Stage or unstage individual lines,
+resolve conflicts in a split view, and manage branches, commits, and GitHub pull requests
+from keyboard-driven popups. Status refreshes and Git actions run asynchronously;
+initial repository discovery and `git init` are synchronous.
 
 ## Demo
 
@@ -16,9 +18,11 @@ asynchronously; initial repository discovery is synchronous. GitHub PR support u
 - A POSIX shell (`sh`)
 - optional: [`gh`](https://cli.github.com) for pull requests (`gh auth login`)
 - optional: [fidget.nvim](https://github.com/j-hui/fidget.nvim) for progress spinners (without it you get plain notifications)
+- optional: [diff-ribbons.nvim](https://github.com/nukkua/diff-ribbons.nvim) for two-pane diff connectors and hunk actions
 
 Git runs without interactive credential prompts. Set up an SSH agent or a credential helper
-before fetching or pushing.
+before fetching or pushing. The Git editor bridge does not support repository paths containing a
+single quote.
 
 ## Install
 
@@ -41,7 +45,7 @@ require("petal").setup({
   base_branches = { "origin/develop", "origin/main" },  -- first existing ref; otherwise origin/HEAD, then origin/develop
   recent = 10,                                         -- commits in the Recent section
   height = 12,                                         -- height of the bottom pickers/popups
-  commit_suggest = nil,                                -- agent that suggests commit messages, see below
+  commit_suggest = nil,                                -- command (argv list) to suggest commit messages, see below
   mappings = {},                                       -- status keys, see below
   watch = true,                                        -- refresh when the repo changes outside nvim
   diff_ribbons = true,                                 -- use the optional diff-ribbons.nvim gutter with d
@@ -56,32 +60,49 @@ vim.keymap.set("n", "<leader>gg", "<cmd>Petal<cr>", { desc = "Git status" })
 `simple = true` keeps petal plain: the status buffer and the core keys (`c b f p P l Z`,
 `s S <C-s> u U x`, `d e`, `<C-r> <CR>`, folds, `?`, `q`). It turns off the automatic PR line and
 branch-list PR badges, the conflict radar, the background fetch on open, the file watcher and
-the summary under the commit buffer. Pull and push can still fetch. You can bind any other
-action yourself, e.g. `mappings = { r = "rebase", O = "pr" }`.
+the summary under the commit buffer. Pull and push can still fetch, and commit message
+suggestions still run if configured. You can bind any other action yourself,
+e.g. `mappings = { r = "rebase", O = "pr" }`.
 
 ## Usage
 
 - `:Petal` opens the status buffer for the current directory's repository, or offers to initialize
   one. Press `?` to list your active keys. Full docs: `:h petal`.
 - `:Petal <args>` runs `git <args>` through the shell (e.g. `:Petal log -5`); `Q` prompts for the
-  arguments. After opening Petal, commands run from the selected repository root.
-- `d` compares `HEAD` (left) with the `local` file (right). `:DiffOff` returns to status without saving or
-  dropping edits; in the diff, `ZZ` saves and `ZQ` discards unsaved edits. `e` opens conflict
-  resolution on a conflicted file.
-- Install [diff-ribbons.nvim](https://github.com/nukkua/diff-ribbons.nvim) to connect changes
-  across the two panes opened by `d`. From a changed line, use `:DiffRibbonsApply` to stage
-  a matching saved hunk or `:DiffRibbonsRevert` to restore its HEAD lines in the local buffer
-  without saving. Set `diff_ribbons = false` to keep the native view.
-- `D` opens the diff popup: what your branch adds vs its base (`base...HEAD`), vs any ref, or any range.
+  arguments. Commands run from the current directory until you open status, then from the
+  selected repository root.
+- `s` and `u` stage and unstage files, hunks, or selected lines. Use `za` to expand a file's diff,
+  `<CR>` to jump to a file or open a commit, and `<C-r>` to refresh status.
+- `d` compares a file in `HEAD` (left) with the local version (right). `:DiffOff` returns to status
+  without saving or dropping edits; `ZZ` saves and `ZQ` discards unsaved edits, from either pane.
+  Files absent from HEAD have nothing to compare. On a conflicted file, `d` and `e` both open
+  conflict resolution instead.
+- With diff-ribbons.nvim installed, `d` connects changes across the panes. On a changed line,
+  `:DiffRibbonsApply` stages a matching unstaged hunk from a saved file; if there's no match,
+  stage it from status instead. `:DiffRibbonsRevert` restores the hunk's HEAD lines in the local
+  buffer without saving. Set `diff_ribbons = false` to use the native diff without the gutter.
+- `D` opens the diff popup: what your branch adds vs its base (`base...HEAD`), vs a selected
+  local or remote branch, or a range you enter.
 - `b l` and `b R` list local and remote branches. Use `<CR>` to switch or edit the list and write
   it with `:w`; remote edits are limited to deleting eligible branches with merged PRs.
-- `a` absorbs eligible staged hunks into their unpushed commits after a preview; `o` in a commit
-  view moves a hunk or file's hunks to another unpushed commit without changing HEAD's final tree.
-- `O` opens the PR popup: list (`<CR>` copies the PR URL), checkout, diff, checks (`<CR>` on a failed
-  GitHub Actions job shows its failed-step log), create, open, close.
+- `a` absorbs eligible staged hunks into their unpushed commits after a preview. In a commit view,
+  `o` moves a hunk or a file's hunks to another unpushed commit or into a new commit without
+  changing HEAD's final tree.
+- `O` opens the PR popup: status, list (`<CR>` copies the PR URL), checkout, diff, checks
+  (including failed GitHub Actions logs when available), create, open, and close.
 - Creating a PR with `reviewers` set opens a quickfix picker. `<Tab>` marks one or more reviewers
   and `<CR>` confirms. `<CR>` with nothing marked takes the row under the cursor, and the
   `(no reviewer)` row creates the PR without one.
+
+## Lua API
+
+| Call | Behavior |
+| --- | --- |
+| `require("petal").setup(opts)` | Configure Petal; optional. |
+| `require("petal").open()` | Open status, like `:Petal`. |
+| `require("petal").refresh()` | Refresh an existing status buffer. |
+| `require("petal").command("log -5")` | Run a Git command; omit the argument to prompt. |
+| `require("petal").diff_off()` | Close the file diff, like `:DiffOff`. |
 
 ## Mappings
 
