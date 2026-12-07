@@ -3,6 +3,11 @@
 Magit-style Git status for Neovim, built on the Git CLI. Status refreshes and Git actions run
 asynchronously; initial repository discovery is synchronous. GitHub PR support uses `gh`.
 
+## Demo
+
+![petal.nvim demo](assets/demo.gif)
+
+[Download / watch MP4](assets/demo.mp4)
 
 ## Requirements
 
