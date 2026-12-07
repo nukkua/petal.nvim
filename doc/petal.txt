@@ -94,7 +94,8 @@ watch                                                      *petal-opt-watch*
 diff_ribbons                                        *petal-opt-diff_ribbons*
   Add colorscheme-aware connectors to the two-pane `d` view when
   diff-ribbons.nvim (https://github.com/nukkua/diff-ribbons.nvim) is installed.
-  Set to false to use native diff without the gutter. Default: true.
+  See |petal-diff| for hunk actions. Set to false to use native diff without
+  the gutter. Default: true.
 
 simple                                                    *petal-opt-simple*
   `true`: petal as plain as it gets, a status buffer with the core keys.
@@ -114,8 +115,8 @@ simple                                                    *petal-opt-simple*
 :Petal                  Open the status buffer for the repo of the current
                         directory. Outside a repo it offers `git init`.
 :Petal {args}           Run `git {args}` through `sh` and show its output,
-                        e.g. `:Petal log -5`. After the status has been
-                        opened, the command uses that repository's root.
+                        e.g. `:Petal log -5`. Uses the current directory until
+                        status is opened, then uses that repository's root.
                         Short output is a message; long output opens a
                         buffer. `Q` prompts for the same arguments.
 
@@ -124,9 +125,10 @@ simple                                                    *petal-opt-simple*
                         status, leaving the file as it is. `ZZ`/`ZQ` in the
                         diff do the same after saving/dropping the edits.
 
-Lua: `require("petal").open()` opens status, `refresh()` refreshes an
-existing status buffer, `command("log -5")` runs a command (`command()`
-prompts), and `diff_off()` does the same as |:DiffOff|.
+Lua: on the module returned by `require("petal")`, `setup(opts)` configures
+Petal (optional), `open()` opens status, `refresh()` refreshes an existing
+status buffer, `command("log -5")` runs a command (`command()` prompts),
+and `diff_off()` does the same as |:DiffOff|.
 
 Popups list their actions; `-` followed by a key toggles an argument (it is
 remembered per popup), `q` or <Esc> closes. Actions run on the item under the
@@ -173,7 +175,7 @@ Key     Action           Does ~
                          last touched its lines, see |petal-absorb|
 `o`     move_hunk        In a commit view: move the hunk (or file) under the
                          cursor to another unpushed commit, see |petal-move|
-`d`     diff             Vimdiff of the file vs HEAD (working | head)
+`d`     diff             Vimdiff of the file vs HEAD (HEAD | local)
                          `ZZ` saves the file and closes, `ZQ` drops its
                          unsaved edits (also those made before `d`) and
                          closes, from either pane; then they are plain Vim
@@ -298,16 +300,19 @@ An unknown action name is reported once with a warning, and by
 ==============================================================================
 6. DIFFS                                                          *petal-diff*
 
-`d` on a file opens a vimdiff with `HEAD` on the left and the `local` file
-on the right. |:DiffOff| closes it. See |petal-opt-diff_ribbons| for an
-optional connector gutter. On a changed line, use `:DiffRibbonsApply` to
-stage a matching saved hunk or `:DiffRibbonsRevert` to restore its HEAD
-lines in the local buffer without saving.
+`d` on a file opens a vimdiff with `HEAD` on the left and the local file
+on the right. Files absent from HEAD have nothing to compare; on a
+conflicted file, `d` enters conflict resolution like `e`. |:DiffOff| closes
+the two-pane diff. With |petal-opt-diff_ribbons| enabled and diff-ribbons.nvim
+installed, use `:DiffRibbonsApply` on a changed line to stage a matching
+unstaged hunk from a saved file. If there is no match, stage it from status
+instead. `:DiffRibbonsRevert` restores the hunk's HEAD lines in the local
+buffer without saving.
 `D` opens the diff popup:
 
   `b`  Branch vs base   what the branch adds: `<base>...HEAD`, base from
                        |petal-opt-base_branches|
-  `r`  Branch vs ref    the same against a branch you pick
+  `r`  Branch vs ref    the same against a local or remote branch you pick
   `c`  Range            any `git diff` arguments, e.g. `main..feature`
                        (prefilled with `<commit>..HEAD` on a commit row)
 
