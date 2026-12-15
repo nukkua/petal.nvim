@@ -118,6 +118,11 @@ local function lines(s)
   end
   return t
 end
+-- lines() for nvim_buf_set_lines: 0.13+ takes the string and splits it in C (~1.5x faster), same edges trimmed
+local buftext = vim.fn.has("nvim-0.13") == 0 and lines or function(s)
+  local a = (s or ""):find("[^\n]")
+  return a and s:sub(a, s:find("\n*$") - 1) or {}
+end
 -- lines() streamed: no intermediate table, same trimempty edges and internal blank lines
 -- every message is "subject: what happened", extra lines are detail.
 -- info goes to fidget (corner, fades out); warnings/errors stay in vim.notify so they're not missed.
@@ -318,7 +323,7 @@ local function scratch(name, ft, text)
   local prev = vim.api.nvim_get_current_buf()
   local buf = vim.api.nvim_create_buf(false, true)
   vim.bo[buf].bufhidden = "hide"
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, type(text) == "table" and text or lines(text))
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, type(text) == "table" and text or buftext(text))
   vim.bo[buf].modifiable = false
   vim.bo[buf].filetype = ft
   pcall(vim.api.nvim_buf_set_name, buf, "git://" .. name)
@@ -2471,31 +2476,37 @@ end
 -- then one autosquash rebase folds them in. Fixups are built in a temporary index, so the real index
 -- and worktree are untouched until the rebase; what has no single owner stays staged.
 -- ponytail: plain text modifications only (new/deleted/renamed/binary/mode-change files stay staged)
--- history edits written as straight-line code: fn(run, raw, wait) runs in a coroutine, each git call
--- yields until it answers. run = stdout or error with git's message, raw = the whole result.
--- wait(start) pauses on a callback API (a picker): start(resume). Any error ends the job and
+-- history edits written as straight-line code: fn(run, raw, wait) runs in a vim.async task (0.13+) or
+-- a bare coroutine, each git call yields until it answers. run = stdout or error with git's message,
+-- raw = the whole result. wait(start) pauses on a callback API (a picker): start(resume). Any error ends the job and
 -- removes tmp (the scratch index); HEAD only moves on the job's last write, so nothing is half done
 local function job(name, tmp, fn)
-  local co
-  local function resume(...)
-    local ok, err = coroutine.resume(co, ...)
-    if not ok then os.remove(tmp); notify(name .. ": " .. tostring(err), vim.log.levels.ERROR) end
+  local co, await, resume
+  local function fail(err) os.remove(tmp); notify(name .. ": " .. tostring(err), vim.log.levels.ERROR) end
+  if vim.async then
+    await = vim.async.await -- 0.13+
+  else
+    function resume(...)
+      local ok, err = coroutine.resume(co, ...)
+      if not ok then fail(err) end
+    end
+    -- a picker may answer synchronously, while this coroutine is still running: resume on the next tick
+    function await(start)
+      start(function(...) local a = { ... } vim.schedule(function() resume(unpack(a)) end) end)
+      return coroutine.yield()
+    end
   end
   local function raw(args, env, stdin)
-    git(args, { env = env, stdin = stdin }, resume)
-    return coroutine.yield()
+    return await(function(cb) git(args, { env = env, stdin = stdin }, cb) end)
   end
   local function run(args, env, stdin)
     local r = raw(args, env, stdin)
     if r.code ~= 0 then error(failure(r), 0) end
     return r.stdout
   end
-  -- a picker may answer synchronously, while this coroutine is still running: resume on the next tick
-  local function wait(start)
-    start(function(...) local a = { ... } vim.schedule(function() resume(unpack(a)) end) end)
-    return coroutine.yield()
-  end
-  co = coroutine.create(function() fn(run, raw, wait) os.remove(tmp) end)
+  local function body() fn(run, raw, await) os.remove(tmp) end
+  if vim.async then return vim.async.run(body):on_complete(function(err) if err then fail(err) end end) end
+  co = coroutine.create(body)
   resume()
 end
 
@@ -2958,7 +2969,7 @@ local function merge_mode()
         vim.cmd(split)
         local r = stages[stage]
         local b = vim.api.nvim_create_buf(false, true)
-        vim.api.nvim_buf_set_lines(b, 0, -1, false, lines(r.stdout))
+        vim.api.nvim_buf_set_lines(b, 0, -1, false, buftext(r.stdout))
         vim.bo[b].bufhidden, vim.bo[b].modifiable, vim.bo[b].filetype = "wipe", false, ft
         pcall(vim.api.nvim_buf_set_name, b, label .. ":" .. rel)
         vim.api.nvim_win_set_buf(0, b)
@@ -2971,7 +2982,8 @@ local function merge_mode()
       swins[1] = vim.api.nvim_get_current_win()
       local theirs = side(3, tlabel, "rightbelow vsplit")
       swins[2] = vim.api.nvim_get_current_win()
-      vim.api.nvim_win_set_height(swins[2], math.min(math.floor(vim.o.lines / 3), 15))
+      local h = math.min(math.floor(vim.o.lines / 3), 15)
+      if vim.api.nvim_win_resize then vim.api.nvim_win_resize(swins[2], -1, h) else vim.api.nvim_win_set_height(swins[2], h) end
       -- built while the user was in another tab: they stay there
       vim.api.nvim_set_current_win(vim.api.nvim_win_get_tabpage(prev) == vim.api.nvim_win_get_tabpage(mwin) and mwin or prev)
       vim.api.nvim_win_set_cursor(mwin, pos)
@@ -4554,7 +4566,7 @@ M._t = {
     return t
   end,
   bindings = bindings, parse_status = parse_status, parse_diff = parse_diff, split_diff = split_diff, parse_merge_tree = parse_merge_tree, git_batch = git_batch, paint = paint, ns = ns, untracked_diff = untracked_diff, hunk_owner = hunk_owner, parse_conflicts = parse_conflicts,
-  parse_files = parse_files, split_diff_raw = split_diff_raw, patch = patch, branch_plan = branch_plan, branches = branches, remote_unsafe = remote_unsafe, kind_of = kind_of, ci_summary = ci_summary, failure = failure, cut = cut, refchunks = refchunks, show = show, S = S, DECOR = DECOR,
+  parse_files = parse_files, split_diff_raw = split_diff_raw, patch = patch, branch_plan = branch_plan, branches = branches, remote_unsafe = remote_unsafe, kind_of = kind_of, ci_summary = ci_summary, failure = failure, cut = cut, refchunks = refchunks, show = show, buftext = buftext, lines = lines, S = S, DECOR = DECOR,
 }
 
 return M

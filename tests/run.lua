@@ -76,6 +76,15 @@ test("parse_status", function()
   })
 end)
 
+test("buftext: set_lines gets the same lines as lines()", function()
+  local b = vim.api.nvim_create_buf(false, true)
+  for _, s in ipairs({ "", "\n\n", "a", "a\n", "\n\na\n\nb\n\n\n", "a\r\nb" }) do
+    vim.api.nvim_buf_set_lines(b, 0, -1, false, t.buftext(s))
+    local want = t.lines(s)
+    eq(vim.api.nvim_buf_get_lines(b, 0, -1, false), #want > 0 and want or { "" }, vim.inspect(s))
+  end
+end)
+
 test("parse_diff", function()
   local d = t.parse_diff(table.concat({
     "diff --git a/x b/x", "index 1..2 100644", "--- a/x", "+++ b/x",
