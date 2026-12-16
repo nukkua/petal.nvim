@@ -3951,21 +3951,18 @@ function P.push()
       { "u", "--set-upstream", "Set upstream" }, { "h", "--no-verify", "Disable hooks" }, { "n", "--dry-run", "Dry run" } },
     groups = {
       { "Push " .. (d.st.head or "HEAD") .. " to", {
+        -- push doesn't wait for fetch --all (network on every remote): git itself rejects a stale push
         { "p", d.push or d.st.upstream or "remote (sets upstream)", function(a)
-          fetch_bg(function()
-            if not push_ok(a, d.push or d.st.upstream) then return end
-            local function pushed() S.pr_at = {} end
-            if d.st.upstream then return act(cat({ "push" }, a), { msg = "Pushing", show = true, after = pushed }) end
-            remote(function(r) act(cat({ "push", "-u" }, a, { r, "HEAD" }), { msg = "Pushing", show = true, after = pushed }) end)
-          end)
+          if not push_ok(a, d.push or d.st.upstream) then return end
+          local function pushed() S.pr_at = {} end
+          if d.st.upstream then return act(cat({ "push" }, a), { msg = "Pushing", show = true, after = pushed }) end
+          remote(function(r) act(cat({ "push", "-u" }, a, { r, "HEAD" }), { msg = "Pushing", show = true, after = pushed }) end)
         end },
         { "e", "Elsewhere", function(a)
-          fetch_bg(function()
-            refs({ "refs/remotes" }, function(l)
-              pick("Push to", l, function(b)
-                local r, br = b:match("^([^/]+)/(.+)$")
-                if push_ok(a, b) then act(cat({ "push" }, a, { r, "HEAD:refs/heads/" .. br }), { msg = "Pushing", show = true }) end
-              end)
+          refs({ "refs/remotes" }, function(l)
+            pick("Push to", l, function(b)
+              local r, br = b:match("^([^/]+)/(.+)$")
+              if push_ok(a, b) then act(cat({ "push" }, a, { r, "HEAD:refs/heads/" .. br }), { msg = "Pushing", show = true }) end
             end)
           end)
         end },
